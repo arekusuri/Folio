@@ -123,9 +123,16 @@ async function executeTool(message) {
   const root = workspaceEntry?.handle || null;
   if (!root) return toolResult(call, "error", "No workspace is selected for this chat. Use the Folio dropdown and choose Select folder for this chat.");
 
-  const permission = await root.queryPermission({ mode: "read" });
+  // Chrome can report a persisted directory handle as "prompt" in an offscreen
+  // document even when its read operations are still authorized. Probe the
+  // operation itself and let File System Access return NotAllowedError if the
+  // permission is genuinely unavailable.
+  const permission = await root.queryPermission({ mode: "read" }).catch((error) => {
+    console.warn("[Folio] Could not query workspace permission", error);
+    return "unknown";
+  });
   if (permission !== "granted") {
-    return toolResult(call, "error", "Local folder permission is not currently active for this chat. Use the Folio dropdown and select the folder again for this chat.");
+    console.info(`[Folio] Workspace permission reports "${permission}"; attempting the requested read operation.`);
   }
 
   switch (call.tool) {
@@ -169,6 +176,11 @@ function validateToolCall(rawCall) {
   }
 
   call.path = normalizeRelativePath(String(rawCall.path || ".").trim());
+  if (tool === "list_files" && rawCall.depth !== undefined) {
+    const depth = Number(rawCall.depth);
+    if (!Number.isInteger(depth) || depth < 1) throw new Error("list_files depth must be a positive integer.");
+    call.depth = Math.min(depth, 20);
+  }
   return call;
 }
 
@@ -214,7 +226,7 @@ async function listFiles(root, call, settings, state) {
       items,
       truncated,
       maxItems: settings.maxListItems,
-      maxDepth: settings.maxListDepth,
+      maxDepth: call.depth || settings.maxListDepth,
       depth: 0,
       largeDirs,
       includeDirs: true,

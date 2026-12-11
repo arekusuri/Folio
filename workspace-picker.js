@@ -1,8 +1,9 @@
-import { saveWorkspaceHandle } from "./lib/idb.js";
+import { getWorkspaceHandle, saveWorkspaceHandle } from "./lib/idb.js";
 
 const params = new URLSearchParams(location.search);
 const requestId = params.get("requestId") || "";
 const workspaceKey = params.get("workspaceKey") || `workspace:${crypto.randomUUID()}`;
+const mode = params.get("mode") === "reauthorize" ? "reauthorize" : "select";
 const statusEl = document.getElementById("status");
 const selectButton = document.getElementById("select");
 const cancelButton = document.getElementById("cancel");
@@ -19,7 +20,28 @@ cancelButton.addEventListener("click", () => {
 // Chrome may allow the native picker to open because this window was opened
 // from a direct user gesture in the ChatGPT composer. If not, the visible
 // Select folder button remains as the explicit gesture fallback.
-setTimeout(() => selectWorkspace(true), 80);
+if (mode === "reauthorize") {
+  selectButton.textContent = "Grant access";
+  prepareReauthorize();
+} else {
+  setTimeout(() => selectWorkspace(true), 80);
+}
+
+async function prepareReauthorize() {
+  try {
+    const handle = await getWorkspaceHandle(workspaceKey);
+    if (!handle) {
+      setStatus("The saved folder could not be found. Choose the folder again.");
+      selectButton.textContent = "Choose folder";
+      return;
+    }
+    setStatus(`Click Grant access to authorize ${handle.name || "the selected folder"}.`);
+  } catch (error) {
+    const message = String(error?.message || error);
+    console.warn("[Folio] Could not load saved workspace", error);
+    setStatus(`Could not load the saved folder. ${message}`);
+  }
+}
 
 async function selectWorkspace(autoAttempt) {
   if (selecting || completed) return;
@@ -32,10 +54,16 @@ async function selectWorkspace(autoAttempt) {
 
   selecting = true;
   selectButton.disabled = true;
-  setStatus("Opening native folder picker…");
+  setStatus(mode === "reauthorize" ? "Requesting folder access…" : "Opening native folder picker…");
 
   try {
-    const handle = await window.showDirectoryPicker({ mode: "read" });
+    let handle;
+    if (mode === "reauthorize") {
+      handle = await getWorkspaceHandle(workspaceKey);
+      if (!handle) throw new Error("The saved folder could not be found.");
+    } else {
+      handle = await window.showDirectoryPicker({ mode: "read" });
+    }
     const permission = await handle.requestPermission({ mode: "read" });
     if (permission !== "granted") {
       completed = true;
