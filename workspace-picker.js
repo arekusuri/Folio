@@ -3,12 +3,13 @@ import { getWorkspaceHandle, saveWorkspaceHandle } from "./lib/idb.js";
 const params = new URLSearchParams(location.search);
 const requestId = params.get("requestId") || "";
 const workspaceKey = params.get("workspaceKey") || `workspace:${crypto.randomUUID()}`;
-const mode = params.get("mode") === "reauthorize" ? "reauthorize" : "select";
+let mode = params.get("mode") === "reauthorize" ? "reauthorize" : "select";
 const statusEl = document.getElementById("status");
 const selectButton = document.getElementById("select");
 const cancelButton = document.getElementById("cancel");
 let selecting = false;
 let completed = false;
+let savedWorkspaceHandle = null;
 
 selectButton.addEventListener("click", () => selectWorkspace(false));
 cancelButton.addEventListener("click", () => {
@@ -35,6 +36,7 @@ async function prepareReauthorize() {
       selectButton.textContent = "Choose folder";
       return;
     }
+    savedWorkspaceHandle = handle;
     setStatus(`Click Grant access to authorize ${handle.name || "the selected folder"}.`);
   } catch (error) {
     const message = String(error?.message || error);
@@ -59,51 +61,36 @@ async function selectWorkspace(autoAttempt) {
   try {
     let handle;
     if (mode === "reauthorize") {
-      handle = await getWorkspaceHandle(workspaceKey);
+      // This handle was loaded before the click. Do not await IndexedDB here,
+      // because the callback would run after transient user activation ended.
+      handle = savedWorkspaceHandle;
       if (!handle) throw new Error("The saved folder could not be found.");
-    } else {
-      handle = await window.showDirectoryPicker({ mode: "read" });
-    }
-    const permission = await handle.requestPermission({ mode: "read" });
-    if (permission !== "granted") {
-      completed = true;
-      const error = "Folder permission was not granted.";
-      setStatus(error);
-      postResult({ ok: false, error });
-      setTimeout(() => window.close(), 500);
+      const permission = await requestReadPermission(handle);
+      if (permission !== "granted") {
+        selecting = false;
+        selectButton.disabled = false;
+        setStatus("Folder access was not granted. Click Grant access to retry.");
+        return;
+      }
+      await publishWorkspace(handle, permission);
       return;
     }
 
-    const name = handle.name || "Selected folder";
-    setStatus("Saving workspace…");
-    await saveWorkspaceHandle(handle, workspaceKey);
-
-    await chrome.runtime.sendMessage({ type: "FOLIO_PREPARE_OFFSCREEN" }).catch((error) => {
-      console.warn("Folio could not prepare offscreen after workspace selection", error);
-    });
-
-    const refresh = await chrome.runtime.sendMessage({ type: "FOLIO_REFRESH_WORKSPACE_HANDLE", workspaceKey }).catch((error) => {
-      console.warn("Folio could not refresh offscreen workspace handle", error);
-      return null;
-    });
-
-    try {
-      const channel = new BroadcastChannel("folio-workspace");
-      channel.postMessage({ type: "FOLIO_SET_WORKSPACE_HANDLE", workspaceKey, handle, name });
-      setTimeout(() => channel.close(), 500);
-    } catch (broadcastError) {
-      console.warn("Folio workspace picker could not broadcast handle", broadcastError);
+    handle = await window.showDirectoryPicker({ mode: "read" });
+    const existingPermission = await handle.queryPermission({ mode: "read" });
+    if (existingPermission !== "granted") {
+      // The directory picker's activation may already be exhausted. Keep the
+      // handle and turn this window into an explicit Grant access flow.
+      savedWorkspaceHandle = handle;
+      mode = "reauthorize";
+      selecting = false;
+      selectButton.disabled = false;
+      selectButton.textContent = "Grant access";
+      setStatus(`Folder selected: ${handle.name || "workspace"}. Click Grant access to authorize it.`);
+      return;
     }
 
-    completed = true;
-    setStatus(`Workspace connected: ${name}`);
-    postResult({
-      ok: true,
-      workspaceKey,
-      name,
-      permission: refresh?.permission || permission
-    });
-    setTimeout(() => window.close(), 350);
+    await publishWorkspace(handle, existingPermission);
   } catch (error) {
     if (error?.name === "AbortError") {
       completed = true;
@@ -119,17 +106,105 @@ async function selectWorkspace(autoAttempt) {
       return;
     }
 
-    completed = true;
-    const message = String(error?.message || error);
-    console.warn("Folio could not select workspace", error);
-    setStatus(`Could not connect folder. ${message}`);
-    postResult({ ok: false, error: message });
+    const details = {
+      name: String(error?.name || "Error"),
+      message: String(error?.message || error),
+      stack: String(error?.stack || ""),
+      userActivation: getActivationState(),
+      mode
+    };
+    console.error("[Folio] Folder authorization failed", details);
+    setStatus(`Could not connect folder. ${details.name}: ${details.message}`);
+    postResult({ ok: false, error: `${details.name}: ${details.message}` });
   } finally {
     if (!completed) {
       selecting = false;
       selectButton.disabled = false;
     }
   }
+}
+
+async function requestReadPermission(handle) {
+  const userActivation = getActivationState();
+  console.info("[Folio] Requesting folder permission", {
+    name: handle.name,
+    mode,
+    userActivation
+  });
+  if (navigator.userActivation && !navigator.userActivation.isActive) {
+    throw new DOMException(
+      "Folder authorization requires an active user gesture. Click Grant access again.",
+      "SecurityError"
+    );
+  }
+
+  try {
+    const permission = await handle.requestPermission({ mode: "read" });
+    console.info("[Folio] Folder permission result", {
+      name: handle.name,
+      permission,
+      userActivation
+    });
+    return permission;
+  } catch (error) {
+    console.error("[Folio] Folder permission request failed", {
+      name: String(error?.name || "Error"),
+      message: String(error?.message || error),
+      stack: String(error?.stack || ""),
+      userActivation
+    });
+    throw error;
+  }
+}
+
+async function publishWorkspace(handle, permission) {
+  const name = handle.name || "Selected folder";
+  setStatus("Saving workspace…");
+  await saveWorkspaceHandle(handle, workspaceKey);
+
+  await chrome.runtime.sendMessage({ type: "FOLIO_PREPARE_OFFSCREEN" }).catch((error) => {
+    console.warn("[Folio] Could not prepare offscreen after workspace selection", error);
+  });
+
+  try {
+    const channel = new BroadcastChannel("folio-workspace");
+    channel.postMessage({ type: "FOLIO_SET_WORKSPACE_HANDLE", workspaceKey, handle, name });
+    setTimeout(() => channel.close(), 500);
+  } catch (broadcastError) {
+    console.warn("[Folio] Workspace picker could not broadcast handle", broadcastError);
+  }
+
+  await delay(100);
+  const refreshed = await chrome.runtime.sendMessage({
+    type: "FOLIO_GET_WORKSPACE_STATUS",
+    workspaceKey
+  }).catch((error) => {
+    console.warn("[Folio] Could not refresh workspace status", error);
+    return null;
+  });
+
+  completed = true;
+  setStatus(`Workspace connected: ${name}`);
+  postResult({
+    ok: true,
+    workspaceKey,
+    name,
+    permission: permission === "granted" ? "granted" : refreshed?.permission || permission
+  });
+  setTimeout(() => window.close(), 350);
+}
+
+function getActivationState() {
+  if (!navigator.userActivation) return { supported: false, isActive: null, hasBeenActive: null };
+  return {
+    supported: true,
+    isActive: navigator.userActivation.isActive,
+    hasBeenActive: navigator.userActivation.hasBeenActive
+  };
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function isUserActivationError(error) {
