@@ -3095,6 +3095,7 @@ function createFileBrowserSurfaces({
 
     document.addEventListener("click", onDocumentClick, true);
     document.addEventListener("keydown", onDocumentKeydown, true);
+    document.addEventListener("keydown", onFileExplorerShortcut, true);
     document.addEventListener("keydown", onTechnicalPanelKeydown, true);
     document.addEventListener("click", onGlobalClickForFolioMenu, false);
     window.addEventListener("resize", repositionOpenFolioMenu, { passive: true });
@@ -3249,6 +3250,39 @@ function createFileBrowserSurfaces({
     event.stopPropagation();
     event.stopImmediatePropagation();
     startTask(userText).catch(handleTaskError);
+  }
+
+  function onFileExplorerShortcut(event) {
+    if (
+      event.key.toLowerCase() !== "f"
+      || !event.ctrlKey
+      || event.metaKey
+      || event.altKey
+      || event.shiftKey
+    ) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+
+    const visiblePanel = document.querySelector(
+      '#folio-standalone-browser .folio-technical-panel:not([hidden]), '
+      + '.folio-technical-expander[data-expanded="true"] .folio-technical-panel:not([hidden])'
+    );
+    if (visiblePanel) {
+      if (!visiblePanel.hasAttribute("tabindex")) visiblePanel.setAttribute("tabindex", "-1");
+      visiblePanel.focus();
+      return;
+    }
+
+    const button = fileBrowserSurfaces.ensureComposerBrowserButton();
+    if (button) {
+      button.click();
+      return;
+    }
+    fileBrowserSurfaces.openStandaloneBrowser().catch((error) => {
+      console.error("[Folio] Could not open file explorer with Ctrl+F", error);
+    });
   }
 
   async function toggleChatWorkMode() {
