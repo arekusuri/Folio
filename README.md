@@ -24,12 +24,14 @@ This release improves the conversation UI while preserving the visible tool-call
 
 ## Behavior
 
+Folio starts **Actived** by default for new conversations. Use the **Actived/Deactived** switch in the file-explorer toolbar to change the state.
+
 When a conversation is **Paused**:
 
 - Folio does not intercept messages.
 - Folio does not inject bootstrap/reminder instructions.
 - Folio does not execute tool calls.
-- The composer button remains visible.
+- The Folio status menu remains available from the file explorer toolbar.
 
 When a conversation is **Active**:
 
@@ -44,7 +46,7 @@ When a conversation is **Active**:
 
 ## Workspace selection
 
-Workspace selection happens from the Folio dropdown inside the ChatGPT composer.
+Workspace selection happens from the Folio menu in the file explorer toolbar.
 
 Each conversation can have its own workspace:
 
@@ -76,7 +78,7 @@ This per-chat setting only affects `read_file`. Chrome directory permission and 
 
 ## Folder browser
 
-Collapsed Folio tool messages include a **Browse files** control. Opening it shows the current folder in a floating Finder-style panel. Drag anywhere on the title row to reposition it, or drag the bottom-right corner to resize it. Folio remembers the panel's size and position across close, minimize, and page refresh. The **Folio** menu is available directly in the explorer toolbar instead of inside ChatGPT's composer. A persistent folder icon is always available beside the conversation title, including on a new chat before the conversation has a title; minimizing the panel returns to that icon. If the conversation has no workspace, the header icon opens a floating setup modal where the user can name the workspace and start Chrome's secure folder authorization. Clicking a folder asks the extension directly for that one directory at depth 1; it does not send a new ChatGPT message or recursively preload the workspace. Clicking a file requests metadata only.
+Collapsed Folio tool messages include a **Browse files** control. Opening it shows the current folder in a floating Finder-style panel. Drag anywhere on the title row to reposition it, or drag the bottom-right corner to resize it. Folio remembers the panel's size and position across close, minimize, and page refresh. The **Folio** menu is available directly in the explorer toolbar. A persistent folder icon is available inside ChatGPT's composer next to the add-files control, including on a new chat before the conversation has a title; minimizing the panel returns to that icon. Starting a new topic closes any open file-browser surface. Folder selection uses the secure extension picker directly without an intermediate setup modal. Clicking a folder asks the extension directly for that one directory at depth 1; it does not send a new ChatGPT message or recursively preload the workspace. Clicking a file requests metadata only.
 
 Workspace selection is conversation-scoped. An unsaved draft's pending workspace is committed only when that draft becomes a conversation; switching chats or starting another new chat discards that pending binding and refreshes any open explorer for the active conversation.
 
@@ -88,8 +90,9 @@ Workspace selection is conversation-scoped. An unsaved draft's pending workspace
 4. Click **Load unpacked**.
 5. Select this `folio-extension` folder.
 6. Open `https://chatgpt.com`.
-7. Use the Folio dropdown in ChatGPT's composer to select a local folder for the current chat.
-8. Use the Folio dropdown to set the current chat to **Active**.
+7. Open the folder icon beside the ChatGPT title.
+8. Use the **Folio** menu in the file explorer toolbar to select a local folder for the current chat.
+9. Folio is enabled by default; use the toolbar toggle to pause or re-enable it.
 
 ## Security model
 
@@ -98,5 +101,24 @@ Workspace selection is conversation-scoped. An unsaved draft's pending workspace
 - Folio does not write, delete, rename, or modify local files.
 - Folio rejects absolute paths and `../` traversal.
 - Sensitive text files require confirmation before sending.
+- Sensitive approvals are one-time, task-bound challenges tied to the bytes the user reviewed.
+- Complete private-key blocks are redacted in masked mode.
 - `attach_file` always requires confirmation before upload.
 - File contents are treated as untrusted data.
+
+## Development checks
+
+```bash
+npm install
+npm run build
+npm test
+npm run check
+```
+
+Content-script source lives under `src/content/`. The manifest loads the generated
+`dist/content/chatgpt.js` bundle, so run `npm run build` after changing content
+script modules. The file-browser feature is split across dedicated modules for its
+navigation model, rendering, controller, pointer interactions, surface lifecycle,
+and persisted viewport geometry. ChatGPT integration is split across selectors,
+the DOM adapter, protocol parsing/formatting, prompt templates, styles and status
+UI, abortable async controls, and the approval dialog.

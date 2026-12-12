@@ -4,20 +4,15 @@ const params = new URLSearchParams(location.search);
 const requestId = params.get("requestId") || "";
 const workspaceKey = params.get("workspaceKey") || `workspace:${crypto.randomUUID()}`;
 const preferredName = params.get("name") || "";
+const openerOrigin = params.get("openerOrigin") || "";
 let mode = params.get("mode") === "reauthorize" ? "reauthorize" : "select";
 const statusEl = document.getElementById("status");
 const selectButton = document.getElementById("select");
-const cancelButton = document.getElementById("cancel");
 let selecting = false;
 let completed = false;
 let savedWorkspaceHandle = null;
 
 selectButton.addEventListener("click", () => selectWorkspace(false));
-cancelButton.addEventListener("click", () => {
-  if (completed) return;
-  postResult({ ok: false, cancelled: true });
-  window.close();
-});
 
 if (mode === "reauthorize") {
   // Chrome may allow the native picker to open because this window was opened
@@ -77,7 +72,15 @@ async function selectWorkspace(autoAttempt) {
       return;
     }
 
-    handle = await window.showDirectoryPicker({ mode: "read" });
+    const pickerPromise = window.showDirectoryPicker({ mode: "read" });
+    const restorePickerUi = hidePickerUiDuringNativeDialog();
+    try {
+      handle = await pickerPromise;
+    } catch (error) {
+      restorePickerUi();
+      throw error;
+    }
+    restorePickerUi();
     const existingPermission = await handle.queryPermission({ mode: "read" });
     if (existingPermission !== "granted") {
       // The directory picker's activation may already be exhausted. Keep the
@@ -95,12 +98,12 @@ async function selectWorkspace(autoAttempt) {
   } catch (error) {
     if (error?.name === "AbortError") {
       completed = true;
-      postResult({ ok: false, cancelled: true });
+      await postResult({ ok: false, cancelled: true });
       window.close();
       return;
     }
 
-    if (autoAttempt && isUserActivationError(error)) {
+    if (autoAttempt) {
       selecting = false;
       selectButton.disabled = false;
       setStatus("Click Select folder to open the native folder picker.");
@@ -116,7 +119,7 @@ async function selectWorkspace(autoAttempt) {
     };
     console.error("[Folio] Folder authorization failed", details);
     setStatus(`Could not connect folder. ${details.name}: ${details.message}`);
-    postResult({ ok: false, error: `${details.name}: ${details.message}` });
+    await postResult({ ok: false, error: `${details.name}: ${details.message}` });
   } finally {
     if (!completed) {
       selecting = false;
@@ -185,14 +188,13 @@ async function publishWorkspace(handle, permission, preferredName = "") {
   });
 
   completed = true;
-  setStatus(`Workspace connected: ${name}`);
-  postResult({
+  await postResult({
     ok: true,
     workspaceKey,
     name,
     permission: permission === "granted" ? "granted" : refreshed?.permission || permission
   });
-  setTimeout(() => window.close(), 350);
+  window.close();
 }
 
 function getActivationState() {
@@ -208,17 +210,20 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isUserActivationError(error) {
-  const name = String(error?.name || "");
-  const message = String(error?.message || error || "").toLowerCase();
-  return name === "SecurityError" || message.includes("user activation") || message.includes("user gesture");
+function hidePickerUiDuringNativeDialog() {
+  const root = document.documentElement;
+  const previousVisibility = root.style.visibility;
+  root.style.visibility = "hidden";
+  return () => {
+    root.style.visibility = previousVisibility;
+  };
 }
 
 function setStatus(text) {
   statusEl.textContent = text;
 }
 
-function postResult(payload) {
+async function postResult(payload) {
   const message = {
     type: "FOLIO_WORKSPACE_PICKER_RESULT",
     requestId,
@@ -226,7 +231,14 @@ function postResult(payload) {
   };
 
   try {
-    window.opener?.postMessage(message, "*");
+    await chrome.runtime.sendMessage(message);
+  } catch (error) {
+    console.warn("Folio workspace picker could not notify the extension", error);
+  }
+
+  try {
+    if (!openerOrigin) throw new Error("Missing trusted opener origin.");
+    window.opener?.postMessage(message, openerOrigin);
   } catch (error) {
     console.warn("Folio workspace picker could not notify opener", error);
   }

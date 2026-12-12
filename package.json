@@ -1,0 +1,10 @@
+{
+  "name": "folio-browser-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "build": "node scripts/build-content.mjs",
+    "check": "node --check src/content/index.js && node --check background.js && node --check offscreen.js && node --check workspace-picker.js && node --check popup.js && node --check lib/redaction.js && node --check lib/approval-store.js && npm run build"
+  }
+}
