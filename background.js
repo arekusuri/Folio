@@ -34,6 +34,18 @@ async function handleMessage(message) {
       return { ok: true, settings };
     }
 
+    case "FOLIO_GET_BROWSER_GEOMETRY": {
+      const stored = await chrome.storage.local.get("browserGeometry");
+      return { ok: true, geometry: normalizeBrowserGeometry(stored.browserGeometry) };
+    }
+
+    case "FOLIO_SAVE_BROWSER_GEOMETRY": {
+      const geometry = normalizeBrowserGeometry(message.geometry);
+      if (!geometry) return { ok: false, error: "Invalid file browser geometry." };
+      await chrome.storage.local.set({ browserGeometry: geometry });
+      return { ok: true, geometry };
+    }
+
     case "FOLIO_OPEN_POPUP": {
       try {
         await chrome.action.openPopup();
@@ -112,6 +124,21 @@ async function handleMessage(message) {
 async function getSettings() {
   const stored = await chrome.storage.local.get("settings");
   return normalizeSettings(stored.settings || DEFAULT_SETTINGS);
+}
+
+function normalizeBrowserGeometry(value) {
+  if (!value || typeof value !== "object") return null;
+  const left = Number(value.left);
+  const top = Number(value.top);
+  const width = Number(value.width);
+  const height = Number(value.height);
+  if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  return {
+    left: Math.max(0, Math.round(left)),
+    top: Math.max(0, Math.round(top)),
+    width: Math.round(width),
+    height: Math.round(height)
+  };
 }
 
 async function resolveWorkspaceKey(message) {

@@ -68,6 +68,18 @@ They remain in the conversation context so the agent loop continues to work. The
 
 Bootstrap and reminder prompts are not hidden yet because they are sent together with the user's real request.
 
+## Sensitive-read approvals
+
+Sensitive text reads ask for confirmation by default. Choose **Always allow in this chat** in the approval dialog, or use the Folio dropdown's **Ask before sensitive reads** toggle, to persist full-read approval for the current conversation.
+
+This per-chat setting only affects `read_file`. Chrome directory permission and every `attach_file` upload still require explicit confirmation.
+
+## Folder browser
+
+Collapsed Folio tool messages include a **Browse files** control. Opening it shows the current folder in a floating Finder-style panel. Drag anywhere on the title row to reposition it, or drag the bottom-right corner to resize it. Folio remembers the panel's size and position across close, minimize, and page refresh. The **Folio** menu is available directly in the explorer toolbar instead of inside ChatGPT's composer. A persistent folder icon is always available beside the conversation title, including on a new chat before the conversation has a title; minimizing the panel returns to that icon. If the conversation has no workspace, the header icon opens a floating setup modal where the user can name the workspace and start Chrome's secure folder authorization. Clicking a folder asks the extension directly for that one directory at depth 1; it does not send a new ChatGPT message or recursively preload the workspace. Clicking a file requests metadata only.
+
+Workspace selection is conversation-scoped. An unsaved draft's pending workspace is committed only when that draft becomes a conversation; switching chats or starting another new chat discards that pending binding and refreshes any open explorer for the active conversation.
+
 ## Install locally
 
 1. Open Chrome.

@@ -44,7 +44,16 @@
       '[data-content-search-turn-key]',
       '[data-turn-id-container]'
     ].join(", "),
-    userRole: 'h4[data-conversation-role="user"]'
+    userRole: 'h4[data-conversation-role="user"]',
+    technicalAction: [
+      'button[aria-label="Copy"]',
+      'button[aria-label="Copy message"]',
+      'button[aria-label="Feedback"]',
+      'button[aria-label="Read aloud"]',
+      'button[aria-label="Share"]',
+      'button[aria-label="More actions"]',
+      '[data-testid*="turn-action"]'
+    ].join(", ")
   };
 
   const TOOL_CALL_START = "%%LOCAL_AGENT_TOOL_CALL%%";
@@ -64,16 +73,23 @@
   let currentWorkspaceKey = null;
   let currentConversationMode = "paused";
   let pendingNewChatMode = "paused";
-  let composerControlInjected = false;
+  let pendingConversationHandoff = false;
   let lastKnownCanonicalUrl = null;
   let composerObserver = null;
   let folioEngineIconTimer = null;
   let folioEngineIconIndex = 0;
   let workspacePickerWindow = null;
   let workspacePickerRequestId = null;
+  let workspaceModal = null;
   let pendingNewChatWorkspace = null;
-  let lastComposerDiscoveryMessage = "";
   let extensionContextInvalidated = false;
+  let activeMinimizedBrowserExpander = null;
+  let pendingBrowserExpanderAfterWorkspaceSetup = null;
+  let pendingStandaloneBrowserAfterWorkspaceSetup = false;
+  let standaloneBrowserHost = null;
+  let browserGeometrySavePromise = Promise.resolve();
+  let browserGeometryCache = null;
+  let folioMenuAnchor = null;
 
   const FOLIO_ENGINE_ICON_CLASSES = [
     "hgi-absolute",
@@ -131,7 +147,10 @@
   });
 
   async function init() {
-    settingsCache = await getSettings();
+    [settingsCache, browserGeometryCache] = await Promise.all([
+      getSettings(),
+      getBrowserGeometry()
+    ]);
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
       if (changes.settings) {
@@ -139,6 +158,12 @@
         if (settingsCache.hideTechnicalMessages) hideFolioTechnicalTurns();
         else showFolioTechnicalTurns();
         updateComposerControl();
+      }
+      if (changes.browserGeometry) {
+        browserGeometryCache = normalizeBrowserGeometry(changes.browserGeometry.newValue);
+        document.querySelectorAll(".folio-technical-panel").forEach((panel) => {
+          if (!panel.hidden) applyBrowserPanelGeometry(panel, browserGeometryCache);
+        });
       }
       if (changes.conversationStates) {
         updateFolioMenu();
@@ -155,14 +180,17 @@
 
     document.addEventListener("click", onDocumentClick, true);
     document.addEventListener("keydown", onDocumentKeydown, true);
+    document.addEventListener("keydown", onTechnicalPanelKeydown, true);
     document.addEventListener("click", onGlobalClickForFolioMenu, false);
     window.addEventListener("resize", repositionOpenFolioMenu, { passive: true });
+    window.addEventListener("resize", clampVisibleBrowserPanels, { passive: true });
     document.addEventListener("scroll", repositionOpenFolioMenu, true);
     window.addEventListener("message", onWindowMessageForFolioWorkspace, false);
 
     installUrlWatcher();
     installComposerObserver();
     installTechnicalTurnHider();
+    ensureHeaderBrowserButton();
     await syncConversationMode();
     ensureComposerControl();
     console.info("[Folio] Content script initialized", {
@@ -182,6 +210,18 @@
     }
   }
 
+  async function getBrowserGeometry() {
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "FOLIO_GET_BROWSER_GEOMETRY" });
+      if (response?.ok) return normalizeBrowserGeometry(response.geometry);
+      const stored = await chrome.storage.local.get("settings");
+      return normalizeBrowserGeometry(stored.settings?.browserGeometry);
+    } catch (error) {
+      console.warn("[Folio] Could not load file browser geometry", error);
+      return null;
+    }
+  }
+
   function normalizeClientSettings(raw) {
     return {
       enabled: true,
@@ -197,8 +237,44 @@
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
   }
 
+  function normalizeBrowserGeometry(value) {
+    if (!value || typeof value !== "object") return null;
+    const left = Number(value.left);
+    const top = Number(value.top);
+    const width = Number(value.width);
+    const height = Number(value.height);
+    if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+    return {
+      left: Math.max(0, Math.round(left)),
+      top: Math.max(0, Math.round(top)),
+      width: Math.round(width),
+      height: Math.round(height)
+    };
+  }
+
+  function isNewChatControl(target) {
+    const control = target?.closest?.("button, a");
+    if (!control) return false;
+    const label = String(control.getAttribute("aria-label") || "").trim();
+    const text = String(control.innerText || control.textContent || "").replace(/\s+/g, " ").trim();
+    return label === "New chat" || text === "New chat";
+  }
+
+  function resetDraftSession({ refreshBrowser = false } = {}) {
+    pendingNewChatWorkspace = null;
+    pendingNewChatMode = "paused";
+    pendingConversationHandoff = false;
+    currentWorkspaceKey = null;
+    currentConversationMode = "paused";
+    updateComposerControl();
+    if (refreshBrowser) invalidateOpenBrowserSession();
+  }
+
   function onDocumentClick(event) {
-    if (event.target?.closest?.("#folio-composer-control, #folio-composer-menu, #folio-approval-modal")) return;
+    if (isNewChatControl(event.target)) {
+      resetDraftSession({ refreshBrowser: !getCanonicalConversationUrl() });
+    }
+    if (event.target?.closest?.("#folio-composer-menu, #folio-approval-modal")) return;
     if (programmaticSend || currentTask || currentConversationMode !== "active") return;
     const button = event.target?.closest?.(SELECTORS.sendButton);
     if (!button) return;
@@ -223,6 +299,24 @@
     startTask(userText).catch(handleTaskError);
   }
 
+  function onTechnicalPanelKeydown(event) {
+    if (event.key !== "Escape") return;
+    if (workspaceModal) {
+      event.preventDefault();
+      closeEmbeddedWorkspaceModal();
+      workspacePickerRequestId = null;
+      selectWorkspaceFromComposer.pendingWorkspaceKey = null;
+      pendingBrowserExpanderAfterWorkspaceSetup = null;
+      pendingStandaloneBrowserAfterWorkspaceSetup = false;
+      return;
+    }
+    const expander = document.querySelector('.folio-technical-expander[data-expanded="true"]');
+    if (!expander) return;
+    event.preventDefault();
+    setTechnicalExpanderOpen(expander, false);
+    expander.querySelector(".folio-technical-toggle")?.focus();
+  }
+
   function handleTaskError(error) {
     console.error("[Folio] Task failed", error);
     currentTask = null;
@@ -238,9 +332,14 @@
 
     const instructionPlan = await buildInstructionPlan(userText);
     const assistantBaseline = takeAssistantSnapshot();
-    await sendTextToChat(instructionPlan.prompt);
-    showFolioEngineStatus();
-    await recordInstructionPlan(instructionPlan);
+    pendingConversationHandoff = !instructionPlan.key;
+    try {
+      await sendTextToChat(instructionPlan.prompt);
+      showFolioEngineStatus();
+      await recordInstructionPlan(instructionPlan);
+    } finally {
+      pendingConversationHandoff = false;
+    }
     await runLoop(assistantBaseline);
     await syncConversationMode();
   }
@@ -291,17 +390,30 @@
 
   async function executeToolWithApproval(call) {
     const workspaceContext = await getWorkspaceExecutionContext();
+    const conversationState = workspaceContext.conversationKey
+      ? await getConversationState(workspaceContext.conversationKey)
+      : null;
+    const autoApproveSensitiveRead = call.tool === "read_file"
+      && conversationState?.allowSensitiveFullReads === true;
     const first = await chrome.runtime.sendMessage({
       type: "FOLIO_EXECUTE_TOOL",
       taskId: currentTask.id,
       call,
       conversationKey: workspaceContext.conversationKey,
-      workspaceKey: workspaceContext.workspaceKey
+      workspaceKey: workspaceContext.workspaceKey,
+      sensitiveDecision: autoApproveSensitiveRead ? "full" : undefined
     });
     if (!first?.ok) return { tool: call.tool, path: call.path || ".", status: "error", message: first?.error || "Tool execution failed." };
     if (!first.approvalRequired) return first.result;
 
-    const decision = await askToolApproval(first);
+    let decision = await askToolApproval(first);
+    if (first.approvalKind === "sensitive_text" && decision === "always") {
+      await saveConversationState(workspaceContext.conversationKey, {
+        allowSensitiveFullReads: true
+      });
+      decision = "full";
+      updateFolioMenu();
+    }
     const second = await chrome.runtime.sendMessage({
       type: "FOLIO_EXECUTE_TOOL",
       taskId: currentTask.id,
@@ -396,41 +508,6 @@
       && style.visibility !== "hidden"
       && style.opacity !== "0"
       && Array.from(rects).some((rect) => rect.width > 0 && rect.height > 0);
-  }
-
-  function findComposerInsertionPoint(form) {
-    if (!form) return null;
-
-    const leadingControls = form.querySelector("[data-composer-leading-controls]");
-    if (leadingControls) {
-      return {
-        container: leadingControls.firstElementChild || leadingControls,
-        method: "append",
-        location: "modern-leading-controls"
-      };
-    }
-
-    const trailingControls = form.querySelector("[data-composer-trailing-controls]");
-    if (trailingControls) {
-      return {
-        container: trailingControls.firstElementChild || trailingControls,
-        method: "prepend",
-        location: "modern-trailing-controls"
-      };
-    }
-
-    const anchorPill = form.querySelector(".__composer-pill");
-    const anchorOuter = anchorPill ? findComposerPillOuter(anchorPill) : null;
-    if (anchorOuter?.parentElement) {
-      return {
-        container: anchorOuter.parentElement,
-        reference: anchorOuter.nextSibling,
-        method: "before",
-        location: "legacy-composer-pill"
-      };
-    }
-
-    return { container: form, method: "append", location: "form-fallback" };
   }
 
   function getComposer() { return findComposerInput(); }
@@ -791,6 +868,7 @@
       reason: request.reason,
       buttons: [
         ["full", "Send full once"],
+        ["always", "Always allow in this chat"],
         ["masked", "Send masked"],
         ["deny", "Deny"]
       ]
@@ -902,17 +980,28 @@
 
   async function syncConversationMode() {
     const canonical = getCanonicalConversationUrl();
+    const previousCanonical = lastKnownCanonicalUrl;
+    const sessionChanged = canonical !== previousCanonical;
     lastKnownCanonicalUrl = canonical;
     const key = await getConversationKey();
     currentConversationKey = key;
 
     if (!key) {
+      if (sessionChanged && previousCanonical) {
+        pendingNewChatWorkspace = null;
+        pendingNewChatMode = "paused";
+      }
       currentWorkspaceKey = pendingNewChatWorkspace?.workspaceKey || null;
       currentConversationMode = pendingNewChatMode;
       updateComposerControl();
+      if (sessionChanged) invalidateOpenBrowserSession();
       return;
     }
 
+    if (sessionChanged && previousCanonical === null && !pendingConversationHandoff) {
+      pendingNewChatWorkspace = null;
+      pendingNewChatMode = "paused";
+    }
     let state = await getConversationState(key);
     const pendingWorkspacePatch = getPendingWorkspacePatch();
     if ((!state?.mode && pendingNewChatMode === "active") || pendingWorkspacePatch.workspaceKey) {
@@ -933,6 +1022,7 @@
     currentWorkspaceKey = state?.workspaceKey || null;
     pendingNewChatMode = "paused";
     updateComposerControl();
+    if (sessionChanged) invalidateOpenBrowserSession();
   }
 
   async function setConversationMode(mode) {
@@ -960,99 +1050,9 @@
   }
 
   function ensureComposerControl() {
-    const form = findComposerContainer();
-    const controls = Array.from(document.querySelectorAll("#folio-composer-control"));
-    let control = controls.find((candidate) => candidate.isConnected) || null;
-
-    for (const duplicate of controls) {
-      if (duplicate !== control) duplicate.remove();
-    }
-
-    if (control && (!form || form.contains(control))) {
-      updateComposerControl();
-      return control;
-    }
-
-    if (control) control.remove();
-    if (!form) {
-      logComposerDiscovery("Composer form is not present yet.");
-      return null;
-    }
-
-    control = buildComposerControl();
-    const insertion = findComposerInsertionPoint(form);
-    if (!insertion?.container) {
-      logComposerDiscovery("Composer found, but no safe insertion point is available.");
-      return null;
-    }
-
-    if (insertion.method === "prepend") {
-      insertion.container.prepend(control);
-    } else if (insertion.method === "before") {
-      insertion.container.insertBefore(control, insertion.reference || null);
-    } else {
-      insertion.container.appendChild(control);
-    }
-
-    composerControlInjected = true;
-    lastComposerDiscoveryMessage = "";
+    document.querySelectorAll("#folio-composer-control").forEach((control) => control.remove());
     updateComposerControl();
-    console.info("[Folio] Composer control injected", {
-      location: insertion.location,
-      composer: describeElement(findComposerInput()),
-      form: describeElement(form)
-    });
-    return control;
-  }
-
-  function logComposerDiscovery(message) {
-    if (message === lastComposerDiscoveryMessage) return;
-    lastComposerDiscoveryMessage = message;
-    console.debug(`[Folio] ${message}`);
-  }
-
-  function describeElement(element) {
-    if (!element) return null;
-    return {
-      tag: element.tagName.toLowerCase(),
-      id: element.id || null,
-      role: element.getAttribute("role"),
-      ariaLabel: element.getAttribute("aria-label"),
-      dataTestId: element.getAttribute("data-testid")
-    };
-  }
-
-  function findComposerPillOuter(pill) {
-    let node = pill.parentElement;
-    for (let i = 0; node && i < 8; i += 1, node = node.parentElement) {
-      if (node.classList?.contains("relative") && node.classList?.contains("ms-1")) return node;
-    }
-    return pill.parentElement;
-  }
-
-  function buildComposerControl() {
-    injectComposerControlStyles();
-    const control = document.createElement("div");
-    control.id = "folio-composer-control";
-    control.className = "relative ms-1 flex items-center gap-1.5";
-    control.innerHTML = `
-      <div>
-        <button type="button" id="folio-composer-button" class="__composer-pill __composer-pill--neutral text-body-regular! group/pill" data-tone="neutral" aria-haspopup="menu" aria-expanded="false">
-          <span class="max-w-40 truncate [[data-collapse-labels]_&]:sr-only">
-            <span class="flex max-w-40 min-w-0 items-center gap-1 [[data-collapse-labels]_&]:sr-only">
-              <span id="folio-composer-dot" aria-hidden="true"></span>
-              <span id="folio-composer-label" class="text-token-text-tertiary min-w-0 truncate">Folio Paused</span>
-            </span>
-          </span>
-          <span id="folio-composer-chevron" aria-hidden="true"><i class="hgi hgi-stroke hgi-rounded hgi-arrow-down-01" aria-hidden="true"></i></span>
-        </button>
-      </div>`;
-    control.querySelector("button").addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      toggleFolioMenu();
-    });
-    return control;
+    return null;
   }
 
   function injectComposerControlStyles() {
@@ -1060,16 +1060,6 @@
     const style = document.createElement("style");
     style.id = "folio-composer-styles";
     style.textContent = `
-      #folio-composer-button{gap:6px;min-height:36px;}
-      #folio-composer-control{flex:0 0 auto;}
-      #folio-composer-button{display:inline-flex;align-items:center;justify-content:center;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;padding:0 8px;white-space:nowrap;}
-      #folio-composer-dot{display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--text-tertiary,#8f8f8f);flex:0 0 auto;}
-      #folio-composer-button[data-folio-state="active"] #folio-composer-dot{background:#34c759;}
-      #folio-composer-button[data-folio-state="running"] #folio-composer-dot{background:#34c759;box-shadow:0 0 0 3px rgba(52,199,89,.18);}
-      #folio-composer-button[data-folio-state="error"] #folio-composer-dot{background:#ff453a;}
-      #folio-composer-chevron{display:inline-flex;align-items:center;justify-content:center;line-height:1;color:var(--text-tertiary,#8f8f8f);margin-left:2px;flex:0 0 auto;}
-      #folio-composer-chevron .hgi{display:inline-block;position:relative;width:16px;height:16px;font-size:16px;line-height:16px;}
-      #folio-composer-chevron .hgi:before{content:"";position:absolute;left:4px;top:5px;width:7px;height:7px;border-right:1.7px solid currentColor;border-bottom:1.7px solid currentColor;transform:rotate(45deg);box-sizing:border-box;}
       #folio-composer-menu{position:fixed;z-index:2147483600;min-width:230px;max-width:min(300px,calc(100vw - 24px));border-radius:16px;padding:6px;background:var(--bg-elevated-primary,var(--bg-primary,Canvas));color:var(--text-primary,CanvasText);box-shadow:0 20px 50px rgba(0,0,0,.24);border:1px solid var(--border-light,rgba(127,127,127,.18));font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:14px;box-sizing:border-box;}
       #folio-composer-menu[hidden]{display:none;}
       #folio-composer-menu .folio-menu-label{font-size:12px;color:var(--text-tertiary,#8f8f8f);padding:6px 10px 4px;font-weight:600;}
@@ -1079,16 +1069,94 @@
       #folio-composer-menu .folio-menu-muted{color:var(--text-tertiary,#8f8f8f);font-size:12px;padding:2px 10px 8px;line-height:1.3;}
       #folio-composer-menu .folio-menu-separator{height:1px;background:var(--border-light,rgba(127,127,127,.18));margin:4px 8px;}
       #folio-composer-menu .folio-check{width:18px;text-align:center;color:#34c759;}
-      .folio-technical-expander{max-width:48rem;margin:8px auto;padding:0 max(1rem,calc(var(--spacing,.25rem)*4));box-sizing:border-box;font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);}
+      #folio-workspace-modal{position:fixed;inset:0;z-index:2147483700;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(0,0,0,.32);backdrop-filter:blur(5px);font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);box-sizing:border-box;}
+      #folio-workspace-modal[hidden]{display:none!important;}
+      .folio-workspace-dialog{width:min(460px,calc(100vw - 32px));border:1px solid var(--border-light,rgba(127,127,127,.24));border-radius:18px;background:var(--surface-primary,var(--main-surface-primary,#fff));color:var(--text-primary,CanvasText);box-shadow:0 24px 80px rgba(0,0,0,.28);padding:20px;box-sizing:border-box;}
+      .folio-workspace-dialog h2{margin:0 0 7px;font-size:18px;line-height:24px;font-weight:650;}
+      .folio-workspace-dialog p{margin:0;color:var(--text-secondary,#666);font-size:13px;line-height:19px;}
+      .folio-workspace-field{display:flex;flex-direction:column;gap:6px;margin-top:16px;}
+      .folio-workspace-field label{font-size:12px;font-weight:600;color:var(--text-secondary,inherit);}
+      .folio-workspace-field input{width:100%;box-sizing:border-box;border:1px solid var(--border-default,rgba(127,127,127,.3));border-radius:10px;background:var(--surface-secondary,rgba(127,127,127,.04));color:inherit;padding:9px 11px;font:inherit;font-size:13px;outline:none;}
+      .folio-workspace-field input:focus{border-color:#0a84ff;box-shadow:0 0 0 3px rgba(10,132,255,.12);}
+      .folio-workspace-note{margin-top:9px!important;color:var(--text-tertiary,#8f8f8f)!important;font-size:11px!important;line-height:16px!important;}
+      .folio-workspace-status{min-height:18px;margin-top:13px;color:var(--text-secondary,#666);font-size:12px;line-height:18px;}
+      .folio-workspace-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;}
+      .folio-workspace-actions button{border:1px solid var(--border-default,rgba(127,127,127,.28));border-radius:9px;background:transparent;color:inherit;padding:8px 12px;font:inherit;font-size:13px;cursor:pointer;}
+      .folio-workspace-actions button.primary{border-color:#0a84ff;background:#0a84ff;color:#fff;}
+      .folio-workspace-actions button:disabled{opacity:.55;cursor:default;}
+      #folio-workspace-receiver{position:fixed;width:1px;height:1px;left:-10000px;top:-10000px;border:0;pointer-events:none;}
+      .folio-technical-expander{max-width:48rem;margin:8px auto 12px;padding:0 max(1rem,calc(var(--spacing,.25rem)*4));box-sizing:border-box;font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);}
       @media (min-width:768px){.folio-technical-expander{padding-left:calc(var(--spacing,.25rem)*16);padding-right:calc(var(--spacing,.25rem)*16);}}
       .folio-technical-expander[hidden]{display:none!important;}
-      .folio-technical-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;border:1px solid var(--border-light,rgba(127,127,127,.22));border-radius:12px;background:var(--surface-secondary,rgba(127,127,127,.06));color:var(--text-secondary,inherit);padding:8px 11px;font:inherit;font-size:13px;line-height:18px;text-align:left;cursor:pointer;}
-      .folio-technical-toggle:hover{background:var(--surface-hover,rgba(127,127,127,.12));}
-      .folio-technical-toggle-label{display:inline-flex;align-items:center;gap:7px;min-width:0;}
-      .folio-technical-toggle-label::before{content:"";width:7px;height:7px;border-radius:50%;background:#0a84ff;box-shadow:0 0 0 3px rgba(10,132,255,.12);flex:0 0 auto;}
-      .folio-technical-chevron{width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);transition:transform .15s ease;margin-right:4px;flex:0 0 auto;}
+      .folio-technical-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;border:1px solid var(--border-light,rgba(127,127,127,.22));border-radius:14px;background:var(--surface-secondary,rgba(127,127,127,.055));color:var(--text-secondary,inherit);padding:9px 12px;font:inherit;font-size:13px;line-height:18px;text-align:left;cursor:pointer;box-shadow:0 1px 1px rgba(0,0,0,.025);transition:background .15s ease,border-color .15s ease,box-shadow .15s ease;}
+      .folio-technical-toggle:hover{background:var(--surface-hover,rgba(127,127,127,.1));border-color:var(--border-default,rgba(127,127,127,.3));}
+      .folio-technical-expander[data-expanded="true"] .folio-technical-toggle{border-color:var(--border-default,rgba(127,127,127,.3));background:var(--surface-secondary,rgba(127,127,127,.08));}
+      .folio-technical-toggle-label{display:inline-flex;align-items:center;gap:8px;min-width:0;font-weight:600;color:var(--text-primary,inherit);}
+      .folio-technical-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-tertiary,#8f8f8f);font-size:12px;font-weight:400;}
+      .folio-technical-toggle-right{display:inline-flex;align-items:center;gap:9px;flex:0 0 auto;}
+      .folio-technical-chevron{width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);transition:transform .15s ease;margin-right:2px;flex:0 0 auto;}
       .folio-technical-expander[data-expanded="true"] .folio-technical-chevron{transform:rotate(-135deg);}
-      section.folio-hidden-technical-turn,[data-folio-hidden-technical-container="true"]{display:none!important;}
+      .folio-technical-panel{position:fixed;left:50%;top:50%;right:auto;bottom:auto;transform:translate(-50%,-50%);z-index:2147483000;display:flex;flex-direction:column;width:min(720px,calc(100vw - 32px));height:min(560px,calc(100dvh - 48px));min-width:min(420px,calc(100vw - 16px));min-height:min(320px,calc(100dvh - 16px));max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);box-sizing:border-box;border:1px solid var(--border-default,rgba(127,127,127,.3));border-radius:16px;background:var(--surface-primary,var(--main-surface-primary,#fff));box-shadow:0 22px 70px rgba(0,0,0,.2),0 4px 18px rgba(0,0,0,.1);overflow:hidden;resize:none;}
+      .folio-technical-panel[hidden]{display:none!important;}
+      .folio-browser{display:flex;flex-direction:column;min-height:0;flex:1;}
+      .folio-browser-toolbar{display:flex;align-items:center;gap:8px;min-height:42px;padding:7px 9px;border-bottom:1px solid var(--border-light,rgba(127,127,127,.18));background:var(--surface-secondary,rgba(127,127,127,.035));cursor:grab;user-select:none;touch-action:none;}
+      .folio-browser-toolbar[data-dragging="true"]{cursor:grabbing;}
+      .folio-browser-drag-handle{display:inline-flex;align-items:center;justify-content:center;width:14px;height:28px;color:var(--text-tertiary,#8f8f8f);font-size:14px;letter-spacing:-2px;flex:0 0 auto;}
+      .folio-browser-nav{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:1px solid var(--border-light,rgba(127,127,127,.22));border-radius:8px;background:var(--surface-primary,transparent);color:var(--text-secondary,inherit);font:inherit;font-size:17px;line-height:1;cursor:pointer;}
+      .folio-browser-nav:hover:not(:disabled){background:var(--surface-hover,rgba(127,127,127,.1));}
+      .folio-browser-nav:disabled{opacity:.35;cursor:default;}
+      .folio-browser-crumbs{display:flex;align-items:center;gap:3px;min-width:0;overflow:hidden;flex:1;}
+      .folio-browser-crumb{max-width:13rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:0;border-radius:6px;background:transparent;color:var(--text-secondary,inherit);padding:4px 5px;font:inherit;font-size:12px;cursor:pointer;}
+      .folio-browser-crumb:hover{background:var(--surface-hover,rgba(127,127,127,.1));color:var(--text-primary,inherit);}
+      .folio-browser-crumb[aria-current="location"]{color:var(--text-primary,inherit);font-weight:600;}
+      .folio-browser-crumb-separator{color:var(--text-tertiary,#8f8f8f);font-size:11px;flex:0 0 auto;}
+      .folio-browser-count{padding-right:3px;color:var(--text-tertiary,#8f8f8f);font-size:11px;white-space:nowrap;}
+      .folio-browser-menu-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 7px;border:1px solid var(--border-light,rgba(127,127,127,.22));border-radius:8px;background:var(--surface-primary,transparent);color:var(--text-secondary,inherit);font:inherit;font-size:11px;line-height:1;cursor:pointer;flex:0 0 auto;}
+      .folio-browser-menu-button:hover{background:var(--surface-hover,rgba(127,127,127,.1));color:var(--text-primary,inherit);}
+      .folio-browser-menu-dot{width:6px;height:6px;border-radius:50%;background:var(--text-tertiary,#8f8f8f);flex:0 0 auto;}
+      .folio-browser-menu-button[data-folio-state="active"] .folio-browser-menu-dot{background:#34c759;}
+      .folio-browser-menu-button[data-folio-state="running"] .folio-browser-menu-dot{background:#34c759;box-shadow:0 0 0 3px rgba(52,199,89,.16);}
+      .folio-browser-menu-button[data-folio-state="error"] .folio-browser-menu-dot{background:#ff453a;}
+      .folio-browser-menu-chevron{width:5px;height:5px;margin-top:-2px;border-right:1.4px solid currentColor;border-bottom:1.4px solid currentColor;transform:rotate(45deg);}
+      .folio-browser-close{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;color:var(--text-secondary,inherit);font:inherit;font-size:18px;line-height:1;cursor:pointer;flex:0 0 auto;}
+      .folio-browser-close:hover{background:var(--surface-hover,rgba(127,127,127,.12));}
+      .folio-browser-resize-handle{position:absolute;right:2px;bottom:2px;z-index:3;width:24px;height:24px;padding:0;border:0;background:transparent;cursor:nwse-resize;touch-action:none;}
+      .folio-browser-resize-handle::before,.folio-browser-resize-handle::after{content:"";position:absolute;right:3px;bottom:3px;border-style:solid;border-color:var(--text-tertiary,#8f8f8f);border-width:0 1px 1px 0;}
+      .folio-browser-resize-handle::before{width:10px;height:10px;opacity:.65;}
+      .folio-browser-resize-handle::after{width:5px;height:5px;right:7px;bottom:7px;opacity:.4;}
+      .folio-browser-fab{position:fixed;right:max(18px,env(safe-area-inset-right));bottom:max(22px,env(safe-area-inset-bottom));z-index:2147483000;display:inline-flex;align-items:center;justify-content:center;width:46px;height:46px;border:1px solid var(--border-default,rgba(127,127,127,.3));border-radius:14px;background:var(--surface-primary,var(--main-surface-primary,#fff));color:#0a84ff;box-shadow:0 10px 30px rgba(0,0,0,.18);cursor:pointer;touch-action:none;}
+      .folio-browser-fab[hidden]{display:none!important;}
+      .folio-browser-fab:hover{background:var(--surface-hover,rgba(10,132,255,.08));}
+      .folio-browser-fab svg{width:24px;height:24px;display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;pointer-events:none;}
+      .folio-browser-fab--header{position:static;right:auto;bottom:auto;width:30px;height:30px;margin-left:2px;border-color:transparent;border-radius:8px;background:transparent;box-shadow:none;flex:0 0 auto;align-self:center;}
+      .folio-browser-fab--empty-header{margin-left:4px;margin-right:auto;}
+      .folio-browser-fab--header:hover{background:var(--surface-hover,rgba(127,127,127,.12));}
+      .folio-browser-fab--header svg{width:19px;height:19px;stroke-width:1.7;}
+      .folio-browser-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-content:start;gap:2px;margin:0;padding:7px;list-style:none;min-height:42px;overflow:auto;}
+      @media (min-width:640px){.folio-browser-list{grid-template-columns:repeat(3,minmax(0,1fr));}}
+      .folio-browser-list{flex:1;min-height:0;}
+      .folio-browser-empty-state{grid-column:1/-1;min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:32px 20px;text-align:center;box-sizing:border-box;}
+      .folio-browser-empty-title{font-size:16px;line-height:22px;font-weight:650;color:var(--text-primary,inherit);}
+      .folio-browser-empty-copy{max-width:340px;font-size:12px;line-height:18px;color:var(--text-tertiary,#8f8f8f);}
+      .folio-browser-empty-action{margin-top:6px;border:1px solid #0a84ff;border-radius:11px;background:#0a84ff;color:#fff;padding:10px 16px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 5px 16px rgba(10,132,255,.2);}
+      .folio-browser-empty-action:hover{filter:brightness(1.04);}
+      .folio-browser-entry{display:flex;align-items:center;gap:9px;min-width:0;width:100%;border:0;border-radius:8px;background:transparent;color:var(--text-primary,inherit);padding:8px;text-align:left;font:inherit;font-size:12px;line-height:16px;cursor:pointer;}
+      .folio-browser-entry:hover,.folio-browser-entry:focus-visible{background:var(--surface-hover,rgba(127,127,127,.1));outline:none;}
+      .folio-browser-entry:focus-visible{box-shadow:inset 0 0 0 2px #0a84ff;}
+      .folio-browser-entry-icon{position:relative;display:inline-flex;align-items:center;justify-content:center;width:25px;height:22px;flex:0 0 auto;}
+      .folio-browser-entry-icon::before{content:"";width:20px;height:15px;border-radius:3px;background:#4f9cf7;box-shadow:inset 0 1px rgba(255,255,255,.3);}
+      .folio-browser-entry[data-kind="folder"] .folio-browser-entry-icon::after{content:"";position:absolute;left:3px;top:2px;width:9px;height:5px;border-radius:3px 3px 0 0;background:#73b4ff;}
+      .folio-browser-entry[data-kind="file"] .folio-browser-entry-icon::before{width:15px;height:19px;border-radius:2px;background:var(--surface-secondary,#f1f1f1);border:1px solid var(--border-default,rgba(127,127,127,.36));box-shadow:none;}
+      .folio-browser-entry[data-kind="file"] .folio-browser-entry-icon::after{content:"";position:absolute;right:4px;top:3px;width:5px;height:5px;border-left:1px solid var(--border-default,rgba(127,127,127,.36));border-bottom:1px solid var(--border-default,rgba(127,127,127,.36));background:var(--surface-primary,transparent);}
+      .folio-browser-entry-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+      .folio-browser-entry-sensitive{flex:0 0 auto;color:#c77b00;font-size:10px;font-weight:600;}
+      .folio-browser-empty,.folio-browser-error{grid-column:1/-1;padding:20px 14px;color:var(--text-tertiary,#8f8f8f);font-size:12px;line-height:18px;text-align:center;}
+      .folio-browser-error{color:#d33b3b;}
+      .folio-browser-error button{margin:9px auto 0;display:block;border:1px solid var(--border-default,rgba(127,127,127,.3));border-radius:8px;background:transparent;color:inherit;padding:5px 9px;font:inherit;cursor:pointer;}
+      .folio-browser-detail{margin:7px;padding:12px;border-radius:9px;background:var(--surface-secondary,rgba(127,127,127,.05));color:var(--text-secondary,inherit);font-size:12px;line-height:20px;white-space:pre-wrap;}
+      .folio-technical-metadata{padding:12px;color:var(--text-secondary,inherit);font-size:12px;line-height:19px;white-space:pre-wrap;}
+      .folio-hidden-technical-turn,[data-folio-hidden-technical-container="true"]{display:none!important;}
+      [data-folio-hidden-technical-actions="true"]{display:none!important;}
       #folio-engine-status{width:100%;box-sizing:border-box;color:var(--text-tertiary,#8f8f8f);font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);pointer-events:none;}
       #folio-engine-status .folio-engine-inner{max-width:48rem;margin:0 auto;padding:10px max(1rem,calc(var(--spacing,.25rem)*4));display:flex;align-items:center;gap:6px;font-size:14px;line-height:20px;}
       @media (min-width: 768px){#folio-engine-status .folio-engine-inner{padding-left:calc(var(--spacing,.25rem)*16);padding-right:calc(var(--spacing,.25rem)*16);}}
@@ -1101,10 +1169,11 @@
   function updateComposerControl() {
     const button = document.getElementById("folio-composer-button");
     const label = document.getElementById("folio-composer-label");
-    if (!button || !label) return;
-    const state = currentTask ? "running" : currentConversationMode;
-    button.dataset.folioState = state;
-    label.textContent = state === "running" ? "Folio Running" : state === "active" ? "Folio Active" : state === "error" ? "Folio Error" : "Folio Paused";
+    if (button && label) {
+      const state = currentTask ? "running" : currentConversationMode;
+      button.dataset.folioState = state;
+      label.textContent = state === "running" ? "Folio Running" : state === "active" ? "Folio Active" : state === "error" ? "Folio Error" : "Folio Paused";
+    }
     updateFolioMenu();
   }
 
@@ -1122,34 +1191,46 @@
     updateComposerControl();
   }
 
-  function toggleFolioMenu() {
+  function toggleFolioMenu(anchor = document.querySelector(".folio-browser-menu-button")) {
     let menu = document.getElementById("folio-composer-menu");
     if (!menu) menu = buildFolioMenu();
     if (!menu.hidden) {
       closeFolioMenu();
       return;
     }
-    positionFolioMenu(menu);
+    folioMenuAnchor = anchor?.isConnected ? anchor : document.querySelector(".folio-browser-menu-button");
+    if (!folioMenuAnchor) return;
+    positionFolioMenu(menu, folioMenuAnchor);
     menu.hidden = false;
-    document.getElementById("folio-composer-button")?.setAttribute("aria-expanded", "true");
+    folioMenuAnchor?.setAttribute("aria-expanded", "true");
     updateFolioMenu();
   }
 
   function closeFolioMenu() {
     const menu = document.getElementById("folio-composer-menu");
     if (menu) menu.hidden = true;
-    document.getElementById("folio-composer-button")?.setAttribute("aria-expanded", "false");
+    document.querySelectorAll(".folio-browser-menu-button")
+      .forEach((button) => button.setAttribute("aria-expanded", "false"));
+    folioMenuAnchor = null;
   }
 
   function repositionOpenFolioMenu() {
     const menu = document.getElementById("folio-composer-menu");
     if (!menu || menu.hidden) return;
     clearTimeout(repositionOpenFolioMenu.timer);
-    repositionOpenFolioMenu.timer = setTimeout(() => positionFolioMenu(menu), 40);
+    repositionOpenFolioMenu.timer = setTimeout(() => {
+      const anchor = folioMenuAnchor?.isConnected ? folioMenuAnchor : document.querySelector(".folio-browser-menu-button");
+      if (!anchor) {
+        closeFolioMenu();
+        return;
+      }
+      folioMenuAnchor = anchor;
+      positionFolioMenu(menu, anchor);
+    }, 40);
   }
 
   function onGlobalClickForFolioMenu(event) {
-    if (event.target?.closest?.("#folio-composer-control, #folio-composer-menu")) return;
+    if (event.target?.closest?.("#folio-composer-menu, .folio-browser-menu-button")) return;
     closeFolioMenu();
   }
 
@@ -1167,6 +1248,7 @@
       <div class="folio-menu-muted" id="folio-menu-status">Loading…</div>
       <div class="folio-menu-separator"></div>
       <button type="button" class="folio-menu-item" data-folio-action="toggle-technical"><span data-folio-technical-label>Show technical messages</span><span></span></button>
+      <button type="button" class="folio-menu-item" data-folio-action="toggle-sensitive-reads"><span data-folio-sensitive-reads-label>Ask before sensitive reads</span><span class="folio-check" data-check="sensitive-reads"></span></button>
       <button type="button" class="folio-menu-item" data-folio-action="select-folder"><span data-folio-folder-label>Select folder for this chat</span><span></span></button>
       <button type="button" class="folio-menu-item" data-folio-action="reauthorize-folder" hidden><span>Grant folder access</span><span></span></button>
       <button type="button" class="folio-menu-item" data-folio-action="stop"><span>Stop current agent</span><span></span></button>
@@ -1198,6 +1280,11 @@
           closeFolioMenu();
           return;
         }
+        if (action === "toggle-sensitive-reads") {
+          await toggleSensitiveReadsTrust();
+          closeFolioMenu();
+          return;
+        }
         if (action === "select-folder") {
           await selectWorkspaceFromComposer();
           return;
@@ -1214,8 +1301,7 @@
     return menu;
   }
 
-  function positionFolioMenu(menu) {
-    const button = document.getElementById("folio-composer-button");
+  function positionFolioMenu(menu, button = folioMenuAnchor || document.querySelector(".folio-browser-menu-button")) {
     if (!button || !menu) return;
 
     const margin = 12;
@@ -1315,6 +1401,11 @@
       }
 
       workspacePickerRequestId = crypto.randomUUID();
+      if (mode === "select") {
+        workspaceModal = await openEmbeddedWorkspaceModal({ workspaceKey });
+        return;
+      }
+
       const pickerUrl = `${chrome.runtime.getURL("workspace-picker.html")}?requestId=${encodeURIComponent(workspacePickerRequestId)}&workspaceKey=${encodeURIComponent(workspaceKey)}&mode=${encodeURIComponent(mode)}`;
       workspacePickerWindow = window.open(
         pickerUrl,
@@ -1342,6 +1433,70 @@
     }
   }
 
+  async function openEmbeddedWorkspaceModal({ workspaceKey }) {
+    closeEmbeddedWorkspaceModal();
+    const modal = document.createElement("div");
+    modal.id = "folio-workspace-modal";
+    modal.innerHTML = `
+      <section class="folio-workspace-dialog" role="dialog" aria-modal="true" aria-labelledby="folio-workspace-title">
+        <h2 id="folio-workspace-title">Connect a local workspace</h2>
+        <p>Give this workspace a name, then choose its folder. Folio will only receive access to the folder you explicitly approve.</p>
+        <div class="folio-workspace-field">
+          <label for="folio-workspace-name">Workspace name</label>
+          <input id="folio-workspace-name" type="text" placeholder="e.g. Work repository" autocomplete="off" />
+        </div>
+        <p class="folio-workspace-note">For security, Chrome does not allow extensions to grant access from a typed path. The native folder picker confirms the actual folder.</p>
+        <div class="folio-workspace-status" role="status">Ready to choose a folder.</div>
+        <div class="folio-workspace-actions">
+          <button type="button" data-folio-workspace-action="cancel">Cancel</button>
+          <button type="button" class="primary" data-folio-workspace-action="choose">Choose folder…</button>
+        </div>
+      </section>`;
+    document.body.appendChild(modal);
+
+    modal.addEventListener("click", (event) => {
+      const action = event.target.closest("[data-folio-workspace-action]")?.dataset.folioWorkspaceAction;
+      if (!action && event.target !== modal) return;
+      if (!action || action === "cancel") {
+        closeEmbeddedWorkspaceModal();
+        selectWorkspaceFromComposer.pendingWorkspaceKey = null;
+        pendingBrowserExpanderAfterWorkspaceSetup = null;
+        pendingStandaloneBrowserAfterWorkspaceSetup = false;
+        return;
+      }
+      if (action === "choose") chooseWorkspaceFromModal(workspaceKey);
+    });
+
+    requestAnimationFrame(() => modal.querySelector("#folio-workspace-name")?.focus());
+    return modal;
+  }
+
+  async function chooseWorkspaceFromModal(workspaceKey) {
+    const modal = document.getElementById("folio-workspace-modal");
+    if (!modal || modal.dataset.busy === "true") return;
+    const preferredName = modal.querySelector("#folio-workspace-name")?.value.trim() || "";
+    modal.dataset.busy = "true";
+    closeEmbeddedWorkspaceModal();
+    const pickerUrl = `${chrome.runtime.getURL("workspace-picker.html")}?requestId=${encodeURIComponent(workspacePickerRequestId)}&workspaceKey=${encodeURIComponent(workspaceKey)}&mode=select&name=${encodeURIComponent(preferredName)}`;
+    workspacePickerWindow = window.open(
+      pickerUrl,
+      "folio-workspace-picker",
+      "popup,width=460,height=320"
+    );
+    if (!workspacePickerWindow) {
+      pendingBrowserExpanderAfterWorkspaceSetup = null;
+      pendingStandaloneBrowserAfterWorkspaceSetup = false;
+      console.warn("[Folio] Could not open the secure workspace window.");
+      return;
+    }
+    try { workspacePickerWindow.focus(); } catch {}
+  }
+
+  function closeEmbeddedWorkspaceModal() {
+    workspaceModal?.remove();
+    workspaceModal = null;
+  }
+
   async function onWindowMessageForFolioWorkspace(event) {
     if (!isExtensionContextValid()) return;
     const extensionOrigin = new URL(chrome.runtime.getURL("/")).origin;
@@ -1351,18 +1506,37 @@
     if (message.type !== "FOLIO_WORKSPACE_PICKER_RESULT") return;
     if (workspacePickerRequestId && message.requestId && message.requestId !== workspacePickerRequestId) return;
 
+    const handledRequestId = workspacePickerRequestId;
+    const fromEmbeddedModal = Boolean(
+      workspaceModal
+      && workspacePickerWindow
+      && event.source === workspacePickerWindow
+    );
     workspacePickerRequestId = null;
     workspacePickerWindow = null;
 
     const status = document.querySelector("#folio-menu-status");
     if (!message.ok) {
       if (message.cancelled) {
+        closeEmbeddedWorkspaceModal();
         selectWorkspaceFromComposer.pendingWorkspaceKey = null;
+        pendingBrowserExpanderAfterWorkspaceSetup = null;
+        pendingStandaloneBrowserAfterWorkspaceSetup = false;
         updateFolioMenu();
         return;
       }
 
       console.warn("[Folio] Workspace picker returned an error", message.error);
+      pendingBrowserExpanderAfterWorkspaceSetup = null;
+      pendingStandaloneBrowserAfterWorkspaceSetup = false;
+      if (fromEmbeddedModal && workspaceModal) {
+        workspacePickerRequestId = handledRequestId;
+        workspaceModal.dataset.busy = "false";
+        const chooseButton = workspaceModal.querySelector('[data-folio-workspace-action="choose"]');
+        if (chooseButton) chooseButton.disabled = false;
+        const modalStatus = workspaceModal.querySelector(".folio-workspace-status");
+        if (modalStatus) modalStatus.textContent = `Could not connect folder. ${message.error || "Unknown error."}`;
+      }
       if (status) {
         status.textContent = `Workspace: Could not connect folder. ${message.error || "Unknown error."}`;
         status.style.whiteSpace = "pre-line";
@@ -1374,6 +1548,7 @@
     const name = message.name || "Selected folder";
     const permission = message.permission || "granted";
     selectWorkspaceFromComposer.pendingWorkspaceKey = null;
+    closeEmbeddedWorkspaceModal();
 
     try {
       const key = await getConversationKey();
@@ -1389,6 +1564,17 @@
         pendingNewChatWorkspace = { workspaceKey, name, permission };
       }
       currentWorkspaceKey = workspaceKey;
+      if (pendingBrowserExpanderAfterWorkspaceSetup) {
+        const expander = pendingBrowserExpanderAfterWorkspaceSetup;
+        pendingBrowserExpanderAfterWorkspaceSetup = null;
+        setTechnicalExpanderOpen(expander, true);
+      } else if (
+        pendingStandaloneBrowserAfterWorkspaceSetup
+        || (standaloneBrowserHost?.querySelector(".folio-technical-panel") && !standaloneBrowserHost.querySelector(".folio-technical-panel").hidden)
+      ) {
+        pendingStandaloneBrowserAfterWorkspaceSetup = false;
+        await openStandaloneBrowser();
+      }
     } catch (error) {
       console.warn("[Folio] Could not save workspace for this chat", error);
       pendingNewChatWorkspace = { workspaceKey, name, permission };
@@ -1414,14 +1600,23 @@
       workspacePickerWindow = null;
       workspacePickerRequestId = null;
       selectWorkspaceFromComposer.pendingWorkspaceKey = null;
+      pendingBrowserExpanderAfterWorkspaceSetup = null;
+      pendingStandaloneBrowserAfterWorkspaceSetup = false;
       updateFolioMenu();
     }, 500);
   }
 
   async function updateFolioMenu() {
+    if (!isExtensionContextValid()) return;
+    const menuState = currentTask ? "running" : currentConversationMode === "active" ? "active" : "paused";
+    const menuStateLabel = menuState === "running" ? "Running" : menuState === "active" ? "Active" : "Paused";
+    document.querySelectorAll(".folio-browser-menu-button").forEach((button) => {
+      button.dataset.folioState = menuState;
+      button.setAttribute("aria-label", `Folio menu, ${menuStateLabel}`);
+      button.title = `Folio menu · ${menuStateLabel}`;
+    });
     const menu = document.getElementById("folio-composer-menu");
     if (!menu) return;
-    if (!isExtensionContextValid()) return;
     menu.querySelector('[data-check="active"]').textContent = currentConversationMode === "active" ? "✓" : "";
     menu.querySelector('[data-check="paused"]').textContent = currentConversationMode !== "active" ? "✓" : "";
     const status = menu.querySelector("#folio-menu-status");
@@ -1430,6 +1625,7 @@
       const state = key ? await getConversationState(key) : null;
       const workspaceKey = key ? state?.workspaceKey || null : pendingNewChatWorkspace?.workspaceKey || null;
       if (workspaceKey) currentWorkspaceKey = workspaceKey;
+      else if (key) currentWorkspaceKey = null;
       const workspace = workspaceKey
         ? await chrome.runtime.sendMessage({ type: "FOLIO_GET_WORKSPACE_STATUS", conversationKey: key, workspaceKey }).catch((error) => {
             console.warn("[Folio] Could not read workspace status", error);
@@ -1449,6 +1645,14 @@
       }
       const technicalLabel = menu.querySelector("[data-folio-technical-label]");
       if (technicalLabel) technicalLabel.textContent = settingsCache.hideTechnicalMessages ? "Show technical messages" : "Hide technical messages";
+      const sensitiveLabel = menu.querySelector("[data-folio-sensitive-reads-label]");
+      if (sensitiveLabel) {
+        sensitiveLabel.textContent = state?.allowSensitiveFullReads
+          ? "Sensitive reads: always allowed"
+          : "Ask before sensitive reads";
+      }
+      const sensitiveCheck = menu.querySelector('[data-check="sensitive-reads"]');
+      if (sensitiveCheck) sensitiveCheck.textContent = state?.allowSensitiveFullReads ? "✓" : "";
       status.textContent = `Workspace: ${workspaceText}
 Permission: ${permissionText}
 Mode: ${currentConversationMode === "active" ? "Active" : "Paused"}
@@ -1484,7 +1688,10 @@ ${urlText}`;
         }
         activeExpanders.add(expander);
         expander.hidden = false;
-        setTechnicalTurnCollapsed(turn, expander.dataset.expanded !== "true");
+        setTechnicalTurnCollapsed(turn, true);
+        if (expander.dataset.minimized === "true") {
+          ensureHeaderBrowserButton();
+        }
       } else {
         setTechnicalTurnCollapsed(turn, false);
         if (turn.__folioTechnicalExpander) turn.__folioTechnicalExpander.hidden = true;
@@ -1493,9 +1700,11 @@ ${urlText}`;
 
     for (const expander of document.querySelectorAll(".folio-technical-expander")) {
       if (!activeExpanders.has(expander) || !expander.__folioTechnicalTurn?.isConnected) {
+        if (activeMinimizedBrowserExpander === expander) activeMinimizedBrowserExpander = null;
         expander.remove();
       }
     }
+    ensureHeaderBrowserButton();
   }
 
   function showFolioTechnicalTurns() {
@@ -1503,6 +1712,7 @@ ${urlText}`;
       setTechnicalTurnCollapsed(turn, false);
       const expander = turn.__folioTechnicalExpander;
       if (expander) {
+        activeMinimizedBrowserExpander = null;
         expander.hidden = true;
         expander.dataset.expanded = "false";
         expander.querySelector(".folio-technical-toggle")?.setAttribute("aria-expanded", "false");
@@ -1514,6 +1724,7 @@ ${urlText}`;
     let expander = turn.__folioTechnicalExpander;
     if (expander?.isConnected) {
       updateTechnicalTurnExpanderLabel(expander, turn);
+      ensureTechnicalExpanderContent(expander, turn);
       return expander;
     }
 
@@ -1527,17 +1738,22 @@ ${urlText}`;
     expander.innerHTML = `
       <button type="button" class="folio-technical-toggle" aria-expanded="false">
         <span class="folio-technical-toggle-label"></span>
-        <span class="folio-technical-chevron" aria-hidden="true"></span>
-      </button>`;
+        <span class="folio-technical-toggle-right">
+          <span class="folio-technical-meta"></span>
+          <span class="folio-technical-chevron" aria-hidden="true"></span>
+        </span>
+      </button>
+      <div class="folio-technical-panel" hidden aria-hidden="true"></div>`;
     updateTechnicalTurnExpanderLabel(expander, turn);
+    ensureTechnicalExpanderContent(expander, turn);
+    expander.querySelector(".folio-technical-panel").addEventListener("click", (event) => {
+      onTechnicalExpanderContentClick(event, expander);
+    });
     expander.querySelector(".folio-technical-toggle").addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       const expanded = expander.dataset.expanded !== "true";
-      expander.dataset.expanded = String(expanded);
-      const button = expander.querySelector(".folio-technical-toggle");
-      button.setAttribute("aria-expanded", String(expanded));
-      setTechnicalTurnCollapsed(turn, !expanded);
+      setTechnicalExpanderOpen(expander, expanded);
     });
 
     container.parentElement.insertBefore(expander, container);
@@ -1545,13 +1761,326 @@ ${urlText}`;
     return expander;
   }
 
+  function setTechnicalExpanderOpen(expander, expanded) {
+    const turn = expander.__folioTechnicalTurn;
+    if (!turn) return;
+    if (expanded) {
+      for (const other of document.querySelectorAll('.folio-technical-expander[data-expanded="true"]')) {
+        if (other !== expander) setTechnicalExpanderOpen(other, false);
+      }
+      if (activeMinimizedBrowserExpander && activeMinimizedBrowserExpander !== expander) {
+        const previous = activeMinimizedBrowserExpander;
+        previous.dataset.minimized = "false";
+        activeMinimizedBrowserExpander = null;
+      }
+    }
+    expander.dataset.expanded = String(expanded);
+    expander.dataset.minimized = "false";
+    const button = expander.querySelector(".folio-technical-toggle");
+    button?.setAttribute("aria-expanded", String(expanded));
+    const panel = expander.querySelector(".folio-technical-panel");
+    if (panel) {
+      panel.hidden = !expanded;
+      if (expanded) applyBrowserPanelGeometry(panel);
+      panel.setAttribute("aria-hidden", String(!expanded));
+    }
+    if (!expanded && activeMinimizedBrowserExpander === expander) {
+      activeMinimizedBrowserExpander = null;
+    }
+    ensureHeaderBrowserButton();
+    if (expanded) hideStandaloneBrowser();
+    setTechnicalTurnCollapsed(turn, true);
+  }
+
+  function setTechnicalExpanderMinimized(expander) {
+    const turn = expander.__folioTechnicalTurn;
+    const panel = expander.querySelector(".folio-technical-panel");
+    if (!turn || !panel) return;
+    if (activeMinimizedBrowserExpander && activeMinimizedBrowserExpander !== expander) {
+      const previous = activeMinimizedBrowserExpander;
+      previous.dataset.minimized = "false";
+    }
+    activeMinimizedBrowserExpander = expander;
+    hideStandaloneBrowser();
+    panel.hidden = true;
+    panel.setAttribute("aria-hidden", "true");
+    expander.dataset.expanded = "false";
+    expander.dataset.minimized = "true";
+    expander.querySelector(".folio-technical-toggle")?.setAttribute("aria-expanded", "false");
+    setTechnicalTurnCollapsed(turn, true);
+    const icon = ensureHeaderBrowserButton();
+    icon?.focus();
+  }
+
+  function findConversationTitleButton() {
+    if (location.pathname === "/") return null;
+    const expectedTitle = document.title.replace(/\s+[-|·]\s+ChatGPT.*$/i, "").trim();
+    if (!expectedTitle || expectedTitle === "ChatGPT") return null;
+    return Array.from(document.querySelectorAll("button"))
+      .find((button) => {
+        const rect = button.getBoundingClientRect();
+        return rect.width > 0
+          && rect.height > 0
+          && rect.top < 180
+          && String(button.innerText || button.textContent || "").trim() === expectedTitle;
+      }) || null;
+  }
+
+  function findEmptyConversationHeaderButton() {
+    return Array.from(document.querySelectorAll('button[aria-label^="Switch mode"]'))
+      .find((button) => {
+        const rect = button.getBoundingClientRect();
+        return rect.width > 0
+          && rect.height > 0
+          && rect.top < 120
+          && Boolean(button.closest("#app-shell-sidebar"));
+      }) || null;
+  }
+
+  function ensureHeaderBrowserButton() {
+    let button = document.getElementById("folio-header-browser-button");
+    if (!button) {
+      button = document.createElement("button");
+      button.id = "folio-header-browser-button";
+      button.type = "button";
+      button.className = "folio-browser-fab folio-browser-fab--header";
+      button.setAttribute("aria-label", "Open Folio files");
+      button.title = "Open Folio files";
+      button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"/></svg>`;
+      button.addEventListener("click", () => {
+        handleHeaderBrowserButtonClick();
+      });
+    }
+    const titleButton = findConversationTitleButton();
+    const titleAnchor = titleButton?.parentElement;
+    const emptyHeaderButton = titleButton ? null : findEmptyConversationHeaderButton();
+    if (titleAnchor?.parentElement) {
+      if (!button.isConnected || button.previousElementSibling !== titleAnchor) {
+        titleAnchor.insertAdjacentElement("afterend", button);
+      }
+      button.classList.add("folio-browser-fab--header");
+      button.classList.remove("folio-browser-fab--empty-header");
+    } else if (emptyHeaderButton?.parentElement) {
+      if (button.previousElementSibling !== emptyHeaderButton) {
+        emptyHeaderButton.insertAdjacentElement("afterend", button);
+      }
+      button.classList.add("folio-browser-fab--header", "folio-browser-fab--empty-header");
+    } else {
+      if (!button.isConnected) document.body.appendChild(button);
+      button.classList.remove("folio-browser-fab--header", "folio-browser-fab--empty-header");
+    }
+    button.hidden = false;
+    return button;
+  }
+
+  async function openBrowserOrWorkspaceSetup(expander) {
+    const knownWorkspaceKey = currentWorkspaceKey || pendingNewChatWorkspace?.workspaceKey || null;
+    if (!knownWorkspaceKey) {
+      await openStandaloneBrowser();
+      return;
+    }
+    const conversationKey = await getConversationKey();
+    const state = conversationKey ? await getConversationState(conversationKey) : null;
+    const workspaceKey = state?.workspaceKey || knownWorkspaceKey;
+    const workspace = await chrome.runtime.sendMessage({
+      type: "FOLIO_GET_WORKSPACE_STATUS",
+      conversationKey,
+      workspaceKey
+    }).catch((error) => {
+      console.warn("[Folio] Could not check folder before opening the browser", error);
+      return null;
+    });
+    if (!workspace?.hasWorkspace) {
+      currentWorkspaceKey = null;
+      await openStandaloneBrowser();
+      return;
+    }
+    if (expander) setTechnicalExpanderOpen(expander, true);
+    else await openStandaloneBrowser();
+  }
+
+  function handleHeaderBrowserButtonClick() {
+    const expanded = document.querySelector('.folio-technical-expander[data-expanded="true"]');
+    if (expanded) {
+      setTechnicalExpanderOpen(expanded, false);
+      return;
+    }
+    const standalonePanel = standaloneBrowserHost?.querySelector(".folio-technical-panel");
+    if (standalonePanel && !standalonePanel.hidden) {
+      standalonePanel.hidden = true;
+      standalonePanel.setAttribute("aria-hidden", "true");
+      return;
+    }
+    if (standalonePanel) {
+      pendingStandaloneBrowserAfterWorkspaceSetup = false;
+      standalonePanel.hidden = false;
+      applyBrowserPanelGeometry(standalonePanel);
+      standalonePanel.setAttribute("aria-hidden", "false");
+      openStandaloneBrowser().catch((error) => {
+        console.error("[Folio] Could not refresh file browser", error);
+      });
+      return;
+    }
+    if (activeMinimizedBrowserExpander?.isConnected) {
+      openBrowserOrWorkspaceSetup(activeMinimizedBrowserExpander).catch((error) => {
+        console.error("[Folio] Could not restore file browser", error);
+      });
+      return;
+    }
+    openBrowserOrWorkspaceSetup(null).catch((error) => {
+      console.error("[Folio] Could not open file browser", error);
+    });
+  }
+
+  async function openStandaloneBrowser() {
+    if (!standaloneBrowserHost) {
+      standaloneBrowserHost = document.createElement("div");
+      standaloneBrowserHost.id = "folio-standalone-browser";
+      standaloneBrowserHost.dataset.folioStandalone = "true";
+      const panel = document.createElement("div");
+      panel.className = "folio-technical-panel";
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-label", "Folio file browser");
+      panel.addEventListener("click", (event) => {
+        onTechnicalExpanderContentClick(event, standaloneBrowserHost);
+      });
+      standaloneBrowserHost.appendChild(panel);
+      document.body.appendChild(standaloneBrowserHost);
+      buildFolderBrowser(standaloneBrowserHost, panel, null);
+    }
+    const panel = standaloneBrowserHost.querySelector(".folio-technical-panel");
+    if (panel) {
+      panel.hidden = false;
+      applyBrowserPanelGeometry(panel);
+      panel.setAttribute("aria-hidden", "false");
+    }
+
+    const browserState = standaloneBrowserHost.__folioBrowserState;
+    if (browserState?.cache.has(browserState.currentPath)) return;
+
+    const conversationKey = await getConversationKey();
+    const conversationState = conversationKey ? await getConversationState(conversationKey) : null;
+    const workspaceKey = conversationState?.workspaceKey
+      || currentWorkspaceKey
+      || pendingNewChatWorkspace?.workspaceKey
+      || null;
+    if (!workspaceKey) {
+      renderFolderSetupPrompt(standaloneBrowserHost, {
+        title: "No folder selected",
+        description: "Choose a local workspace to browse files directly from Chrome.",
+        action: "Choose workspace folder",
+        mode: "select"
+      });
+      return;
+    }
+
+    const workspace = await chrome.runtime.sendMessage({
+      type: "FOLIO_GET_WORKSPACE_STATUS",
+      conversationKey,
+      workspaceKey
+    }).catch((error) => {
+      console.warn("[Folio] Could not check workspace for file explorer", error);
+      return null;
+    });
+    if (!workspace?.hasWorkspace) {
+      currentWorkspaceKey = null;
+      renderFolderSetupPrompt(standaloneBrowserHost, {
+        title: "No folder selected",
+        description: "This chat does not have a working folder yet.",
+        action: "Choose workspace folder",
+        mode: "select"
+      });
+      return;
+    }
+    if (workspace.permission !== "granted") {
+      renderFolderSetupPrompt(standaloneBrowserHost, {
+        title: "Folder permission required",
+        description: `${workspace.name || "The selected workspace"} needs read access before it can be browsed.`,
+        action: "Grant folder access",
+        mode: "reauthorize"
+      });
+      return;
+    }
+    currentWorkspaceKey = workspaceKey;
+    await openFolderBrowserPath(standaloneBrowserHost, browserState?.currentPath || ".");
+  }
+
+  function renderFolderSetupPrompt(host, { title, description, action, mode }) {
+    const state = host.__folioBrowserState;
+    if (!state) return;
+    const { up, crumbs, count, list, detail } = state.ui;
+    up.disabled = true;
+    crumbs.replaceChildren();
+    count.textContent = "";
+    detail.hidden = true;
+    detail.textContent = "";
+
+    const empty = document.createElement("div");
+    empty.className = "folio-browser-empty-state";
+    const heading = document.createElement("div");
+    heading.className = "folio-browser-empty-title";
+    heading.textContent = title;
+    const copy = document.createElement("div");
+    copy.className = "folio-browser-empty-copy";
+    copy.textContent = description;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "folio-browser-empty-action";
+    button.textContent = action;
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      pendingStandaloneBrowserAfterWorkspaceSetup = true;
+      if (mode === "reauthorize") reauthorizeWorkspaceFromComposer();
+      else selectWorkspaceFromComposer();
+    });
+    empty.append(heading, copy, button);
+    list.replaceChildren(empty);
+  }
+
+  function invalidateOpenBrowserSession() {
+    closeFolioMenu();
+    if (!standaloneBrowserHost) return;
+    const state = standaloneBrowserHost.__folioBrowserState;
+    if (state) {
+      state.cache.clear();
+      state.currentPath = ".";
+      state.loading = false;
+      state.ui.up.disabled = true;
+      state.ui.crumbs.replaceChildren();
+      state.ui.count.textContent = "";
+      state.ui.detail.hidden = true;
+      state.ui.detail.textContent = "";
+      state.ui.list.innerHTML = `<div class="folio-browser-empty">Preparing file explorer…</div>`;
+    }
+    const panel = standaloneBrowserHost.querySelector(".folio-technical-panel");
+    if (!panel || panel.hidden) return;
+    openStandaloneBrowser().catch((error) => {
+      console.error("[Folio] Could not refresh file explorer for the current chat", error);
+    });
+  }
+
+  function hideStandaloneBrowser() {
+    const panel = standaloneBrowserHost?.querySelector(".folio-technical-panel");
+    if (!panel) return;
+    if (panel.contains(document.activeElement)) ensureHeaderBrowserButton()?.focus();
+    panel.hidden = true;
+    panel.setAttribute("aria-hidden", "true");
+  }
+
   function updateTechnicalTurnExpanderLabel(expander, turn) {
     const text = turn.textContent || turn.innerText || "";
-    const kind = text.includes(TOOL_CALL_START)
-      ? "tool call"
-      : text.includes(TOOL_RESULT_START)
-        ? "tool result"
-        : "system notice";
+    const technical = parseTechnicalTurnBlock(text);
+    const isFolderResult = technical?.type === "result"
+      && technical.tool === "list_files"
+      && technical.status === "success";
+    const kind = isFolderResult
+      ? "Browse files"
+      : technical?.type === "call"
+        ? `Tool call${technical.tool ? `: ${technical.tool}` : ""}`
+        : technical?.type === "result"
+          ? `Tool result${technical.tool ? `: ${technical.tool}` : ""}`
+          : "System notice";
     const role = turn.matches("[data-chatgpt-assistant-response]")
       || turn.querySelector('[data-conversation-role="assistant"]')
       ? "ChatGPT"
@@ -1559,7 +2088,604 @@ ${urlText}`;
         ? "You"
         : "Folio";
     const label = expander.querySelector(".folio-technical-toggle-label");
-    if (label) label.textContent = `Folio ${kind} · ${role}`;
+    if (label) label.textContent = `Folio · ${kind}`;
+    const toggle = expander.querySelector(".folio-technical-toggle");
+    if (toggle) toggle.setAttribute("aria-label", `Folio ${kind}, ${role}${technical?.path ? `, ${technical.path}` : ""}`);
+    const meta = expander.querySelector(".folio-technical-meta");
+    if (meta) {
+      const path = technical?.path === "." ? "workspace" : technical?.path;
+      meta.textContent = [role, path].filter(Boolean).join(" · ");
+    }
+  }
+
+  function parseTechnicalTurnBlock(text) {
+    const source = String(text || "");
+    const blocks = [
+      ["call", TOOL_CALL_START, TOOL_CALL_END],
+      ["result", TOOL_RESULT_START, TOOL_RESULT_END],
+      ["notice", SYSTEM_NOTICE_START, SYSTEM_NOTICE_END]
+    ];
+    for (const [type, startMarker, endMarker] of blocks) {
+      const startIndex = source.indexOf(startMarker);
+      if (startIndex < 0) continue;
+      const endIndex = source.indexOf(endMarker, startIndex + startMarker.length);
+      if (endIndex < 0) continue;
+      const body = source.slice(startIndex + startMarker.length, endIndex).trim();
+      const data = { type };
+      const contentLines = [];
+      let readingContent = false;
+      for (const line of body.split(/\r?\n/)) {
+        if (readingContent) {
+          contentLines.push(line);
+          continue;
+        }
+        const match = line.match(/^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*?)\s*$/);
+        if (!match) continue;
+        if (match[1] === "content" || match[1] === "message") {
+          readingContent = true;
+          if (match[2]) contentLines.push(match[2]);
+        } else {
+          data[match[1]] = match[2];
+        }
+      }
+      if (contentLines.length) data.content = contentLines.join("\n").trimEnd();
+      return data;
+    }
+    return null;
+  }
+
+  function ensureTechnicalExpanderContent(expander, turn) {
+    const panel = expander.querySelector(".folio-technical-panel");
+    if (!panel) return;
+    const source = turn.textContent || turn.innerText || "";
+    if (expander.__folioTechnicalSource === source) return;
+    expander.__folioTechnicalSource = source;
+    panel.replaceChildren();
+    expander.__folioBrowserState = null;
+
+    const technical = parseTechnicalTurnBlock(source);
+    if (technical?.type === "result"
+      && technical.tool === "list_files"
+      && technical.status === "success"
+      && technical.content) {
+      buildFolderBrowser(expander, panel, technical);
+      return;
+    }
+
+    const summary = document.createElement("div");
+    summary.className = "folio-technical-metadata";
+    const title = technical?.tool || (technical?.type === "notice" ? "Folio notice" : "Folio technical message");
+    const details = [
+      title,
+      technical?.path && `Path: ${technical.path}`,
+      technical?.status && `Status: ${technical.status}`,
+      technical?.content
+    ].filter(Boolean);
+    summary.textContent = details.join("\n");
+    panel.appendChild(summary);
+  }
+
+  function getBrowserGeometryLimits() {
+    const margin = 8;
+    const viewportWidth = Math.max(1, document.documentElement.clientWidth || window.innerWidth || 0);
+    const viewportHeight = Math.max(1, document.documentElement.clientHeight || window.innerHeight || 0);
+    return {
+      margin,
+      viewportWidth,
+      viewportHeight,
+      minWidth: Math.min(420, Math.max(1, viewportWidth - margin * 2)),
+      minHeight: Math.min(320, Math.max(1, viewportHeight - margin * 2)),
+      maxWidth: Math.max(1, viewportWidth - margin * 2),
+      maxHeight: Math.max(1, viewportHeight - margin * 2)
+    };
+  }
+
+  function clampBrowserGeometry(geometry) {
+    const normalized = normalizeBrowserGeometry(geometry);
+    if (!normalized) return null;
+    const limits = getBrowserGeometryLimits();
+    const width = Math.round(Math.min(
+      limits.maxWidth,
+      Math.max(limits.minWidth, normalized.width)
+    ));
+    const height = Math.round(Math.min(
+      limits.maxHeight,
+      Math.max(limits.minHeight, normalized.height)
+    ));
+    return {
+      left: Math.round(Math.min(
+        Math.max(limits.margin, normalized.left),
+        Math.max(limits.margin, limits.viewportWidth - limits.margin - width)
+      )),
+      top: Math.round(Math.min(
+        Math.max(limits.margin, normalized.top),
+        Math.max(limits.margin, limits.viewportHeight - limits.margin - height)
+      )),
+      width,
+      height
+    };
+  }
+
+  function applyBrowserPanelGeometry(panel, geometry = browserGeometryCache) {
+    const clamped = clampBrowserGeometry(geometry);
+    if (!clamped) return false;
+    panel.style.left = `${clamped.left}px`;
+    panel.style.top = `${clamped.top}px`;
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    panel.style.width = `${clamped.width}px`;
+    panel.style.height = `${clamped.height}px`;
+    panel.style.transform = "none";
+    return true;
+  }
+
+  function captureBrowserPanelGeometry(panel) {
+    const rect = panel.getBoundingClientRect();
+    return clampBrowserGeometry({
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height
+    });
+  }
+
+  function saveBrowserPanelGeometry(panel) {
+    const geometry = captureBrowserPanelGeometry(panel);
+    if (!geometry) return;
+    browserGeometryCache = geometry;
+    browserGeometrySavePromise = browserGeometrySavePromise
+      .catch(() => {})
+      .then(async () => {
+        const response = await chrome.runtime.sendMessage({
+          type: "FOLIO_SAVE_BROWSER_GEOMETRY",
+          geometry
+        });
+        if (!response?.ok) throw new Error(response?.error || "Folio could not save the file browser geometry.");
+      })
+      .catch((error) => {
+        console.warn("[Folio] Could not save file browser geometry", error);
+      });
+  }
+
+  function clampVisibleBrowserPanels() {
+    document.querySelectorAll(".folio-technical-panel").forEach((panel) => {
+      if (panel.hidden || !panel.style.left) return;
+      applyBrowserPanelGeometry(panel, captureBrowserPanelGeometry(panel));
+    });
+  }
+
+  function installFloatingDrag(element, handle, onDragEnd) {
+    let drag = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || event.target.closest?.(
+        "button, a, input, textarea, select, [contenteditable=\"true\"]"
+      )) return;
+      const rect = element.getBoundingClientRect();
+      drag = {
+        pointerId: event.pointerId,
+        offsetX: event.clientX - rect.left,
+        offsetY: event.clientY - rect.top,
+        startX: event.clientX,
+        startY: event.clientY,
+        rect,
+        moved: false
+      };
+      event.preventDefault();
+      handle.setPointerCapture?.(event.pointerId);
+    });
+
+    handle.addEventListener("pointermove", (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 3) {
+        drag.moved = true;
+        handle.closest(".folio-browser-toolbar")?.setAttribute("data-dragging", "true");
+        element.style.left = `${drag.rect.left}px`;
+        element.style.top = `${drag.rect.top}px`;
+        element.style.right = "auto";
+        element.style.bottom = "auto";
+        element.style.width = `${drag.rect.width}px`;
+        element.style.height = `${drag.rect.height}px`;
+        element.style.transform = "none";
+      }
+      if (!drag.moved) return;
+      event.preventDefault();
+      const maxLeft = Math.max(8, window.innerWidth - element.offsetWidth - 8);
+      const maxTop = Math.max(8, window.innerHeight - element.offsetHeight - 8);
+      const left = Math.min(Math.max(8, event.clientX - drag.offsetX), maxLeft);
+      const top = Math.min(Math.max(8, event.clientY - drag.offsetY), maxTop);
+      element.style.left = `${left}px`;
+      element.style.top = `${top}px`;
+    });
+
+    const finishDrag = (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const moved = drag.moved;
+      drag = null;
+      handle.closest(".folio-browser-toolbar")?.removeAttribute("data-dragging");
+      if (handle.hasPointerCapture?.(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+      if (moved) onDragEnd?.(element);
+    };
+    handle.addEventListener("pointerup", finishDrag);
+    handle.addEventListener("pointercancel", finishDrag);
+  }
+
+  function installFloatingResize(element, handle, onResizeEnd) {
+    let resize = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const rect = element.getBoundingClientRect();
+      const limits = getBrowserGeometryLimits();
+      resize = {
+        pointerId: event.pointerId,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        startX: event.clientX,
+        startY: event.clientY,
+        moved: false,
+        limits
+      };
+      element.style.left = `${rect.left}px`;
+      element.style.top = `${rect.top}px`;
+      element.style.right = "auto";
+      element.style.bottom = "auto";
+      element.style.width = `${rect.width}px`;
+      element.style.height = `${rect.height}px`;
+      element.style.transform = "none";
+      event.preventDefault();
+      event.stopPropagation();
+      handle.setPointerCapture?.(event.pointerId);
+    });
+
+    handle.addEventListener("pointermove", (event) => {
+      if (!resize || event.pointerId !== resize.pointerId) return;
+      if (!resize.moved && Math.hypot(event.clientX - resize.startX, event.clientY - resize.startY) > 2) {
+        resize.moved = true;
+      }
+      if (!resize.moved) return;
+      event.preventDefault();
+      const width = Math.min(
+        resize.limits.maxWidth,
+        Math.max(resize.limits.minWidth, event.clientX - resize.left)
+      );
+      const height = Math.min(
+        resize.limits.maxHeight,
+        Math.max(resize.limits.minHeight, event.clientY - resize.top)
+      );
+      element.style.width = `${Math.round(width)}px`;
+      element.style.height = `${Math.round(height)}px`;
+    });
+
+    const finishResize = (event) => {
+      if (!resize || event.pointerId !== resize.pointerId) return;
+      const moved = resize.moved;
+      resize = null;
+      if (handle.hasPointerCapture?.(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+      if (moved) onResizeEnd?.(element);
+    };
+    handle.addEventListener("pointerup", finishResize);
+    handle.addEventListener("pointercancel", finishResize);
+  }
+
+  function buildFolderBrowser(expander, panel, technical) {
+    const rootPath = normalizeBrowserPath(technical?.path || ".");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Folio file browser");
+    panel.setAttribute("aria-modal", "false");
+    const browser = document.createElement("div");
+    browser.className = "folio-browser";
+    browser.innerHTML = `
+      <div class="folio-browser-toolbar">
+        <span class="folio-browser-drag-handle" title="Drag file browser" aria-hidden="true">⣿</span>
+        <button type="button" class="folio-browser-nav" data-folio-browser-action="up" aria-label="Go to parent folder" title="Parent folder">↑</button>
+        <div class="folio-browser-crumbs" aria-label="Folder path"></div>
+        <span class="folio-browser-count"></span>
+        <button type="button" class="folio-browser-menu-button" data-folio-browser-action="folio-menu" aria-haspopup="menu" aria-expanded="false" aria-label="Folio menu">
+          <span class="folio-browser-menu-dot" aria-hidden="true"></span>
+          <span class="folio-browser-menu-label">Folio</span>
+          <span class="folio-browser-menu-chevron" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="folio-browser-close" data-folio-browser-action="minimize" aria-label="Minimize file browser" title="Minimize">−</button>
+        <button type="button" class="folio-browser-close" data-folio-browser-action="close" aria-label="Close file browser" title="Close">×</button>
+      </div>
+      <div class="folio-browser-list" role="list" aria-live="polite"></div>
+      <div class="folio-browser-detail" hidden></div>`;
+    const resizeHandle = document.createElement("button");
+    resizeHandle.type = "button";
+    resizeHandle.className = "folio-browser-resize-handle";
+    resizeHandle.setAttribute("aria-label", "Resize file explorer");
+    resizeHandle.title = "Drag to resize";
+    panel.append(browser, resizeHandle);
+    applyBrowserPanelGeometry(panel);
+    installFloatingDrag(
+      panel,
+      browser.querySelector(".folio-browser-toolbar"),
+      saveBrowserPanelGeometry
+    );
+    installFloatingResize(panel, resizeHandle, saveBrowserPanelGeometry);
+
+    const state = {
+      currentPath: rootPath,
+      cache: new Map(),
+      loading: false,
+      ui: {
+        up: browser.querySelector('[data-folio-browser-action="up"]'),
+        crumbs: browser.querySelector(".folio-browser-crumbs"),
+        count: browser.querySelector(".folio-browser-count"),
+        list: browser.querySelector(".folio-browser-list"),
+        detail: browser.querySelector(".folio-browser-detail")
+      }
+    };
+    if (technical?.content) state.cache.set(rootPath, { content: technical.content });
+    expander.__folioBrowserState = state;
+    updateFolioMenu();
+    if (technical?.content) {
+      renderFolderBrowser(expander, rootPath);
+    } else {
+      state.ui.list.innerHTML = `<div class="folio-browser-empty">Preparing file explorer…</div>`;
+    }
+  }
+
+  function normalizeBrowserPath(path) {
+    const normalized = String(path || ".").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+    return normalized && normalized !== "." ? normalized : ".";
+  }
+
+  function renderFolderBrowser(expander, path) {
+    const state = expander.__folioBrowserState;
+    if (!state) return;
+    const cached = state.cache.get(path);
+    if (!cached) return;
+    state.currentPath = path;
+    state.loading = false;
+    const { up, crumbs, count, list, detail } = state.ui;
+    detail.hidden = true;
+    detail.textContent = "";
+    up.disabled = path === ".";
+    renderFolderBreadcrumbs(crumbs, path);
+
+    const entries = parseDirectoryEntries(cached.content);
+    count.textContent = `${entries.length} item${entries.length === 1 ? "" : "s"}`;
+    list.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "folio-browser-empty";
+      empty.textContent = "This folder is empty.";
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const entry of entries) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "folio-browser-entry";
+      button.dataset.kind = entry.isDirectory ? "folder" : "file";
+      button.dataset.folioBrowserAction = entry.isDirectory ? "folder" : "file";
+      button.dataset.path = entry.path;
+      button.title = entry.path;
+
+      const icon = document.createElement("span");
+      icon.className = "folio-browser-entry-icon";
+      icon.setAttribute("aria-hidden", "true");
+      const name = document.createElement("span");
+      name.className = "folio-browser-entry-name";
+      name.textContent = entry.name;
+      button.append(icon, name);
+      if (entry.sensitive) {
+        const sensitive = document.createElement("span");
+        sensitive.className = "folio-browser-entry-sensitive";
+        sensitive.textContent = "Sensitive";
+        button.appendChild(sensitive);
+      }
+      list.appendChild(button);
+    }
+  }
+
+  function renderFolderBreadcrumbs(container, path) {
+    container.replaceChildren();
+    const root = document.createElement("button");
+    root.type = "button";
+    root.className = "folio-browser-crumb";
+    root.dataset.folioBrowserAction = "crumb";
+    root.dataset.path = ".";
+    root.textContent = "Workspace";
+    if (path === ".") root.setAttribute("aria-current", "location");
+    container.appendChild(root);
+    if (path === ".") return;
+
+    let current = "";
+    for (const segment of path.split("/").filter(Boolean)) {
+      const separator = document.createElement("span");
+      separator.className = "folio-browser-crumb-separator";
+      separator.textContent = "/";
+      separator.setAttribute("aria-hidden", "true");
+      container.appendChild(separator);
+
+      current = current ? `${current}/${segment}` : segment;
+      const crumb = document.createElement("button");
+      crumb.type = "button";
+      crumb.className = "folio-browser-crumb";
+      crumb.dataset.folioBrowserAction = "crumb";
+      crumb.dataset.path = current;
+      crumb.textContent = segment;
+      if (current === path) crumb.setAttribute("aria-current", "location");
+      container.appendChild(crumb);
+    }
+  }
+
+  function parseDirectoryEntries(content) {
+    const entries = [];
+    const seen = new Set();
+    for (const line of String(content || "").split(/\r?\n/)) {
+      let value = line.trim();
+      if (!value || value.startsWith("[") || value.startsWith("content:")) continue;
+      const sensitive = /\s+\[sensitive\]$/i.test(value);
+      value = value.replace(/\s+\[sensitive\]$/i, "");
+      value = value.replace(/\s+\[truncated\]$/i, "");
+      const isDirectory = value.endsWith("/");
+      value = value.replace(/\/+$/, "");
+      if (!value || value === "." || value.split("/").includes("..")) continue;
+      const key = `${isDirectory ? "d" : "f"}:${value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({
+        name: value.split("/").filter(Boolean).pop() || value,
+        path: value,
+        isDirectory,
+        sensitive
+      });
+    }
+    return entries.sort((left, right) => {
+      if (left.isDirectory !== right.isDirectory) return left.isDirectory ? -1 : 1;
+      return left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" });
+    });
+  }
+
+  async function onTechnicalExpanderContentClick(event, expander) {
+    const control = event.target.closest("[data-folio-browser-action]");
+    if (!control) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const state = expander.__folioBrowserState;
+
+    const action = control.dataset.folioBrowserAction;
+    if (action === "close") {
+      closeFolioMenu();
+      if (expander.dataset.folioStandalone === "true") hideStandaloneBrowser();
+      else setTechnicalExpanderOpen(expander, false);
+      return;
+    }
+    if (action === "folio-menu") {
+      toggleFolioMenu(control);
+      return;
+    }
+    if (action === "minimize") {
+      closeFolioMenu();
+      if (expander.dataset.folioStandalone === "true") hideStandaloneBrowser();
+      else setTechnicalExpanderMinimized(expander);
+      return;
+    }
+    if (!state || state.loading) return;
+    if (action === "up") {
+      const parts = state.currentPath === "." ? [] : state.currentPath.split("/");
+      parts.pop();
+      await openFolderBrowserPath(expander, parts.join("/") || ".");
+      return;
+    }
+    if (action === "folder" || action === "crumb") {
+      await openFolderBrowserPath(expander, normalizeBrowserPath(control.dataset.path));
+      return;
+    }
+    if (action === "file") {
+      await showFileDetails(expander, control.dataset.path);
+      return;
+    }
+    if (action === "retry") {
+      await openFolderBrowserPath(expander, control.dataset.path || state.currentPath, true);
+    }
+  }
+
+  async function openFolderBrowserPath(expander, path, force = false) {
+    const state = expander.__folioBrowserState;
+    if (!state || state.loading) return;
+    const cached = state.cache.get(path);
+    if (cached && !force) {
+      renderFolderBrowser(expander, path);
+      return;
+    }
+
+    state.loading = true;
+    state.ui.detail.hidden = true;
+    state.ui.list.replaceChildren();
+    const loading = document.createElement("div");
+    loading.className = "folio-browser-empty";
+    loading.textContent = "Loading folder…";
+    state.ui.list.appendChild(loading);
+    state.ui.count.textContent = "";
+    state.ui.up.disabled = true;
+    try {
+      const result = await executeFolioUiTool({ tool: "list_files", path, depth: 1 });
+      if (result?.status !== "success") throw new Error(result?.message || "Folder could not be opened.");
+      state.cache.set(path, { content: result.content || "[empty directory]" });
+      renderFolderBrowser(expander, path);
+    } catch (error) {
+      console.error("[Folio] Could not open folder", { path, error });
+      state.loading = false;
+      state.ui.list.replaceChildren();
+      const failure = document.createElement("div");
+      failure.className = "folio-browser-error";
+      failure.textContent = String(error?.message || error);
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.dataset.folioBrowserAction = "retry";
+      retry.dataset.path = path;
+      retry.textContent = "Try again";
+      failure.appendChild(retry);
+      state.ui.list.appendChild(failure);
+      state.ui.up.disabled = state.currentPath === ".";
+    }
+  }
+
+  async function showFileDetails(expander, path) {
+    const state = expander.__folioBrowserState;
+    if (!state || state.loading) return;
+    state.loading = true;
+    state.ui.detail.hidden = false;
+    state.ui.detail.textContent = `Loading ${path}…`;
+    try {
+      const result = await executeFolioUiTool({ tool: "get_file_info", path });
+      state.ui.detail.textContent = result?.status === "success"
+        ? result.content
+        : result?.message || "File information is unavailable.";
+    } catch (error) {
+      console.error("[Folio] Could not inspect file", { path, error });
+      state.ui.detail.textContent = String(error?.message || error);
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  async function executeFolioUiTool(call) {
+    const taskId = `folio-ui-${crypto.randomUUID()}`;
+    await chrome.runtime.sendMessage({ type: "FOLIO_RESET_TASK", taskId });
+    const workspaceContext = await getWorkspaceExecutionContext();
+    const response = await chrome.runtime.sendMessage({
+      type: "FOLIO_EXECUTE_TOOL",
+      taskId,
+      call,
+      conversationKey: workspaceContext.conversationKey,
+      workspaceKey: workspaceContext.workspaceKey
+    });
+    if (!response?.ok) throw new Error(response?.error || "Folio could not read this folder.");
+    if (response.approvalRequired) throw new Error("This item requires an explicit approval from the main Folio flow.");
+    if (!response.result) throw new Error("Folio returned no result.");
+    return response.result;
+  }
+
+  function findTechnicalActionContainer(displayContainer) {
+    let scope = displayContainer;
+    for (let level = 0; level < 3 && scope; level += 1) {
+      let sibling = scope.nextElementSibling;
+      while (sibling) {
+        const action = sibling.matches?.(SELECTORS.technicalAction)
+          ? sibling
+          : sibling.querySelector?.(SELECTORS.technicalAction);
+        if (action) {
+          let candidate = action.parentElement;
+          while (candidate && candidate !== sibling.parentElement) {
+            if (candidate.contains(displayContainer)) break;
+            const controls = candidate.querySelectorAll("button, [role=\"button\"]").length;
+            const visibleText = String(candidate.innerText || "").trim();
+            if (controls >= 2 && visibleText.length <= 80) return candidate;
+            candidate = candidate.parentElement;
+          }
+        }
+        sibling = sibling.nextElementSibling;
+      }
+      scope = scope.parentElement;
+    }
+    return null;
   }
 
   function setTechnicalTurnCollapsed(turn, collapsed) {
@@ -1569,20 +2695,22 @@ ${urlText}`;
       if (collapsed) container.setAttribute("data-folio-hidden-technical-container", "true");
       else container.removeAttribute("data-folio-hidden-technical-container");
     }
+    const actionContainer = findTechnicalActionContainer(container || turn);
+    if (actionContainer) {
+      if (collapsed) actionContainer.setAttribute("data-folio-hidden-technical-actions", "true");
+      else actionContainer.removeAttribute("data-folio-hidden-technical-actions");
+    }
   }
 
   function getConversationMessageContainers() {
-    const conversationRoot = getCurrentConversationMessageRoot();
-    const scope = (elements) => conversationRoot
-      ? elements.filter((element) => conversationRoot.contains(element))
-      : elements;
-    const modernAssistantTurns = scope(Array.from(document.querySelectorAll("[data-chatgpt-assistant-response]")));
+    // ChatGPT virtualizes old turns into more than one render root. Scoping this
+    // scan to the latest root leaves older technical prompts visible.
+    const modernAssistantTurns = Array.from(document.querySelectorAll("[data-chatgpt-assistant-response]"));
     const oldTurns = Array.from(document.querySelectorAll('section[data-turn="assistant"], section[data-turn="user"]'));
-    const scopedOldTurns = scope(oldTurns);
-    const modernUserTurns = scope(Array.from(document.querySelectorAll(SELECTORS.userRole))
+    const modernUserTurns = Array.from(document.querySelectorAll(SELECTORS.userRole))
       .map((heading) => heading.parentElement)
-      .filter(Boolean));
-    return Array.from(new Set([...modernAssistantTurns, ...scopedOldTurns, ...modernUserTurns]));
+      .filter(Boolean);
+    return Array.from(new Set([...modernAssistantTurns, ...oldTurns, ...modernUserTurns]));
   }
 
   function getCurrentConversationMessageRoot() {
@@ -1612,6 +2740,19 @@ ${urlText}`;
     if (next) hideFolioTechnicalTurns();
     else showFolioTechnicalTurns();
     updateFolioMenu();
+  }
+
+  async function toggleSensitiveReadsTrust() {
+    const key = await getConversationKey();
+    if (!key) {
+      console.warn("[Folio] Sensitive-read trust requires a saved conversation.");
+      return;
+    }
+    const state = await getConversationState(key);
+    await saveConversationState(key, {
+      allowSensitiveFullReads: !state?.allowSensitiveFullReads
+    });
+    await updateFolioMenu();
   }
 
   function showFolioEngineStatus() {

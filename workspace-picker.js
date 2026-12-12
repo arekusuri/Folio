@@ -3,6 +3,7 @@ import { getWorkspaceHandle, saveWorkspaceHandle } from "./lib/idb.js";
 const params = new URLSearchParams(location.search);
 const requestId = params.get("requestId") || "";
 const workspaceKey = params.get("workspaceKey") || `workspace:${crypto.randomUUID()}`;
+const preferredName = params.get("name") || "";
 let mode = params.get("mode") === "reauthorize" ? "reauthorize" : "select";
 const statusEl = document.getElementById("status");
 const selectButton = document.getElementById("select");
@@ -18,10 +19,10 @@ cancelButton.addEventListener("click", () => {
   window.close();
 });
 
-// Chrome may allow the native picker to open because this window was opened
-// from a direct user gesture in the ChatGPT composer. If not, the visible
-// Select folder button remains as the explicit gesture fallback.
 if (mode === "reauthorize") {
+  // Chrome may allow the native picker to open because this window was opened
+  // from a direct user gesture in the ChatGPT composer. If not, the visible
+  // Select folder button remains as the explicit gesture fallback.
   selectButton.textContent = "Grant access";
   prepareReauthorize();
 } else {
@@ -72,7 +73,7 @@ async function selectWorkspace(autoAttempt) {
         setStatus("Folder access was not granted. Click Grant access to retry.");
         return;
       }
-      await publishWorkspace(handle, permission);
+      await publishWorkspace(handle, permission, preferredName);
       return;
     }
 
@@ -90,7 +91,7 @@ async function selectWorkspace(autoAttempt) {
       return;
     }
 
-    await publishWorkspace(handle, existingPermission);
+    await publishWorkspace(handle, existingPermission, preferredName);
   } catch (error) {
     if (error?.name === "AbortError") {
       completed = true;
@@ -157,8 +158,8 @@ async function requestReadPermission(handle) {
   }
 }
 
-async function publishWorkspace(handle, permission) {
-  const name = handle.name || "Selected folder";
+async function publishWorkspace(handle, permission, preferredName = "") {
+  const name = String(preferredName || "").trim() || handle.name || "Selected folder";
   setStatus("Saving workspace…");
   await saveWorkspaceHandle(handle, workspaceKey);
 
